@@ -1,5 +1,2912 @@
 # Changelog
 
+## 3.1.0-beta.0
+
+### Minor Changes
+
+- e6cd62c: Creative retention contract (#2260): creatives outlast campaigns, with mandatory state-change signalling.
+
+  Resolves the 3.0 ambiguity in `docs/creative/creative-libraries.mdx` ("Retention of unassigned creatives is seller-defined") without mandating a numeric retention floor that no industry platform publishes uniformly (GAM is indefinite; Meta ~37 months; FreeWheel 25 months; most others publish nothing). The protocol surface buyers actually need is observability of state changes, not a fixed number.
+
+  **Library lifecycle is independent of buy lifecycle.** A creative MUST persist in the library regardless of the status of the buys that referenced it. Buy rejection, cancellation, or completion releases assignments only. This holds for `sync_creatives`, inline creatives on `create_media_buy`, and platform-native uploads — no carve-out by submission path, and no carve-out by creative composition (assets, brief, brand+catalog pointers, or any combination).
+
+  **State changes are observable.** When a seller archives an unassigned creative, expires it for inactivity, or revokes a previously-approved creative, the seller MUST make the new state observable. For creatives with active assignments the signal is an `impairment` on the buy (existing mechanism from the dependency-impact cluster). For creatives with no active assignments the conformant signal today is the `status` value visible on the next `list_creatives` read — consistent with the [snapshot-and-log contract](docs/protocol/snapshot-and-log.mdx) which already names `list_creatives` as the reliable signal for resource-state changes outside an active buy. A push channel for account-scoped creative state changes is being defined under #2261; once that channel ships, sellers SHOULD additionally fire on it.
+
+  **Library can be a view, not a separate store.** Sellers whose underlying ad server has no library object distinct from per-buy attachment (some CTV/podcast stacks) satisfy "creatives outlast campaigns" by exposing the buyer-synced creative through `list_creatives` for the buy's lifetime and continuing to expose its terminal state after teardown.
+
+  **`creative/specification.mdx` state machine** updated to add an `approved → archived` (seller-initiated) edge, scoped to creatives without active package assignments. Sellers MUST NOT seller-archive a creative with active assignments — the existing `approved → rejected` (revocation) path with an `impairment` on the affected buy is the only conformant route when active serving is involved. The state-machine diagram and rule list both reflect the new edge.
+
+  **`creative-status.json` `archived` enumDescription** widened to acknowledge that archive can be buyer- or seller-initiated, to constrain seller-initiated archive to creatives without active assignments, and to pin the conformant signal to `list_creatives` until the push channel ships. No new enum values; no new fields. Additive description-only change.
+
+  Variant addressability — whether a format's rendered outputs (PMax-style fan-out, `responsive_creative`, `agent_placement`) carry per-variant IDs — is a format-level concern, handled in RFC #3305 / #3307, not a library-retention concern.
+
+  Closes #2260. Refs #2261 (webhook mechanics), #2254 (parent media-buy lifecycle issue, already closed), #3305 / #3307 (format-level variant addressability).
+
+- c54c0d5: Creative-lifecycle webhooks (#2261) lands **#4582 track 3** (per-account subscription model) by making `sync_accounts` the universal account-state write surface — no new tool. Governance and notifications are separate concerns: `sync_governance` remains governance-only; `sync_accounts` carries `notification_configs[]` for webhook subscribers.
+
+  **Events**
+
+  - `creative.status_changed` — fires on every seller- or system-initiated status transition: `processing → rejected`, `pending_review → approved`/`rejected`, `approved → pending_review` (re-review), `approved → rejected` (post-approval revocation), `approved → archived` (seller-initiated). Buyer-initiated transitions do NOT fire — acknowledged on the `sync_creatives` response path. Payload: `creative/creative-status-changed-webhook.json`. `transition.from` is narrowed to `{processing, pending_review, approved}` — post-terminal states never appear there.
+  - `creative.purged` — fires when a creative is destroyed (retention, takedown, advertiser request, legal erasure, account closure). Soft purges retain a tombstone on `list_creatives` for 30 days; hard purges leave no record (sanctioned Rule 4 carve-out for legal erasure). No coalescence permitted. Payload: `creative/creative-purged-webhook.json`.
+
+  **Subscription model — `sync_accounts` polymorphic key**
+
+  `sync_accounts` now supports two modes via `oneOf` on each per-account entry:
+
+  - **Provisioning mode** — flat `brand` + `operator` + `billing` (today's shape, unchanged). Implicit-account sellers provision/upsert.
+  - **Settings-update mode** — `account` (AccountRef) keyed by `account_id` (explicit) or natural key (implicit). No provisioning side effects. Sellers that don't implement either mode reject with `UNSUPPORTED_PROVISIONING`. Explicit-account sellers (DV360-class) gain a single focused write surface for account-level settings.
+
+  Both modes accept `notification_configs[]` (replace semantics — omit to leave unchanged, `[]` to remove all). Each entry has:
+
+  - `subscriber_id` (required, unique per account — no conditional required-when-multiple rules)
+  - `url`, `event_types[]`, optional legacy `authentication`, `active`
+  - Sellers MUST reject `event_types[]` containing media-buy-anchored types (forward rule: "any type whose contract anchors at a media buy or below")
+
+  `list_accounts` echoes `notification_configs[]` per account with credentials redacted (write-only).
+
+  **Governance unchanged**
+
+  `sync_governance` keeps its original surface and scope. Governance agents are **not** implicitly subscribed to webhooks. A governance team that wants creative-lifecycle fires registers its URL as a separate `notification_configs[]` entry on `sync_accounts` — explicit, auditable, filterable via `event_types[]`. No foot-gun where governance endpoints get force-fed signals they aren't built to ingest.
+
+  **Self-serve buyers**
+
+  A buyer who wants webhooks but no governance: just `sync_accounts`. Never touches `sync_governance`. The two surfaces are independent.
+
+  **New schemas**
+
+  - `core/notification-config.json` — per-subscriber config. `subscriber_id` always required, `additionalProperties: false`, `ext` for extensions.
+  - `core/account.notification_configs[]` — read-side echo on the account record.
+  - `enums/creative-event-reason-code.json` — 13 categorical values distinct from `impairment-reason-code`: `review_passed`, `review_failure`, `processing_failure`, `seller_rereview`, `policy_revocation`, `content_drift`, `takedown_request`, `advertiser_request`, `seller_archive` (folds prior `inactivity_archive` + `storage_policy`), `account_closed`, `account_suspended`, `retention_expired` (soft only), `legal_erasure` (hard only). Each value's enumDescription documents buyer remediation; `policy_revocation` vs `content_drift` carries an explicit "when in doubt" rule.
+  - `notification-type.json` extended with `creative.status_changed` and `creative.purged`, plus a "media-buy-anchored vs account-anchored" framing for future additions.
+
+  **Read surface (#4701 track 4 adoption)**
+
+  `list_creatives` adopts the 7-item `webhook_activity[]` checklist:
+
+  - `include_purged: true` returns soft-purged tombstones as a wrapped `purge: { kind, at, reason_code }` block — co-presence enforced by schema, not prose. `status` is frozen pre-purge.
+  - `include_webhook_activity: true` + `webhook_activity_limit` (1–200) return per-creative `webhook_activity[]` records. Items `$ref` the canonical `webhook-activity-record` shape from #4701; `notification_type` discriminates status changes vs purges.
+
+  **Pairing with #4588 impairments**
+
+  When a creative transition breaks active serving (`approved → rejected`), the seller already MUST surface a corresponding `impairment` on every media buy referencing the creative (per #4588's `impairment.coherence`). The two signals are paired but distinct — buyers correlate by `creative_id`. **No ordering guarantee between the two fires** — explicitly documented; reconcile via the snapshot.
+
+  **Retroactive contract**
+
+  When a seller declares support via `get_adcp_capabilities`, the obligation covers all creatives in the library — no grace period.
+
+  **Docs**
+
+  - `docs/accounts/tasks/sync_accounts.mdx` — new § "Two modes: provisioning vs. settings-update" and § "Account-level webhook subscriptions"
+  - `docs/accounts/tasks/list_accounts.mdx` — `notification_configs` response field documented
+  - `docs/creative/specification.mdx § Lifecycle webhooks` — state machine + events; supersedes previous SHOULD language; no-ordering note
+  - `docs/creative/task-reference/list_creatives.mdx` — § Purged tombstones (with `purge` wrapper), § Webhook activity, § Buyer handler (end-to-end example: verify → dedupe → re-read)
+  - `docs/protocol/snapshot-and-log.mdx` — account-level adopters section + Rule 4 carve-out for hard purges
+
+  Closes #2261. Lands #4582 track 3.
+
+- a8aa0ab: spec(media-buy): billing authority + finality flags on both reporting surfaces (closes #2391 for 3.1; dispute task deferred to 3.2).
+
+  Closes part 1 of #2391 — the prerequisite to a structured dispute task. A buyer reading the 3.1 spec can now answer "where do I look for the billing-grade number, and has it stopped moving?" without any new tasks: existing `measurement_terms.billing_measurement` already names the authoritative party; new finality flags on both reporting surfaces mark when numbers are closed for invoicing.
+
+  Changes:
+
+  - `static/schemas/source/media-buy/get-media-buy-delivery-response.json` — add row-level `is_final` and `finalized_at` on `media_buy_deliveries[*]` (alongside existing per-package `is_final`); add `finalized_at` on each `by_package[*]` entry next to existing `is_final`. Row-level finality is equivalent to all packages being final for the same `measurement_window`.
+  - `static/schemas/source/account/report-usage-request.json` — add `final` (default true on absence), `finalized_at` (present iff `final: true`), and `measurement_window` to each usage record. Symmetric with seller-side delivery rows. Description updated to acknowledge sales-agent receivers for buyer-attested / vendor-attested reconciliation.
+  - `static/schemas/source/core/measurement-terms.json` — add optional `finalization_deadline_hours` on `billing_measurement`. When the authoritative party misses the deadline, the seller MAY fall back to seller-attested numbers and the breach is handled under `makegood_policy`.
+  - `docs/media-buy/task-reference/get_media_buy_delivery.mdx` — replace the "AdCP 3.0 does not specify a structured dispute task" paragraph with normative "Final vs provisional" + "Who is authoritative for billing" sections; point at the new advanced-topics page; flag dispute task for 3.2.
+  - `docs/media-buy/advanced-topics/billing-authority.mdx` — new normative page tying the pieces together with worked examples (seller-attested, buyer-3PAS, vendor-attested Nielsen).
+  - `docs.json` — register the new page under media-buy → Concepts.
+
+  Strictly additive — no existing fields change shape, no required-field additions. Agents that don't emit `is_final`/`final`/`finalized_at` remain spec-valid; the absent semantics match the 3.0 baseline.
+
+  A 3.2 issue tracks the structured dispute task that builds on this foundation.
+
+- f8b51e4: spec(media-buy): extend three-shape submitted envelope to `sync_audiences`.
+
+  PR #2434 established the three-shape (`success | error | submitted`) response pattern on `sync_creatives` for operations whose ingestion may be queued before per-item results can be returned. `sync_audiences` is the next natural fit — audience matching is classically asynchronous (`capabilities.audience_targeting.matching_latency_hours` already declares it), and sellers whose pipeline batches ingestion, gates the upload behind governance review, or routes through an upstream clean-room cannot return the per-audience `audiences` array before the response is emitted.
+
+  `SyncAudiencesSubmitted` mirrors `SyncCreativesSubmitted` exactly: top-level `status: "submitted"` + `task_id`, optional `message`, optional advisory `errors[]`, no `audiences` array on the envelope. The synchronous success branch is tightened with the same triple-`not` guard (`errors`, `task_id`, `status: submitted`) so the three shapes are unambiguously mutually exclusive — preserving the structural parser invariant from adcp-client#649 across all three-shape `sync_*` responses.
+
+  This is purely additive on the success/error arms — per-audience asynchronous matching (an audience reported with `status: "processing"` while the rest of the sync resolves synchronously) continues to belong on the synchronous success branch via the existing `audience-status` enum; the submitted envelope is the less-common operation-level async case.
+
+  Files:
+
+  - `static/schemas/source/media-buy/sync-audiences-response.json` — third `SyncAudiencesSubmitted` arm; success/error arms tightened to forbid `task_id` / `status: submitted` so the discriminated union is mutually exclusive.
+  - `docs/media-buy/task-reference/sync_audiences.mdx` — `## Response shapes` documents the three branches; quick-start examples updated to discriminate `submitted` before reading `audiences`; new `## Async patterns` section names the per-audience-async vs operation-level-async distinction.
+  - `scripts/oneof-discriminators.baseline.json` — variant count bumped to 3.
+
+  `sync_accounts` and `sync_event_sources` were considered for the same treatment and deliberately left synchronous:
+
+  - `sync_accounts` — per-item `action` + `status` already cover the realistic async-of-records cases; no operation-level async pattern needed.
+  - `sync_event_sources` — deferred pending implementer input on whether seller-side validation of stream endpoints is a real latency source (filed as a follow-up RFC).
+
+  Closes #2435.
+
+- cb21c9d: feat(training-agent): emit compact JWS governance_context with required plan_hash
+
+  The training agent now signs the `governance_context` it returns from `check_governance` per the [AdCP JWS profile](/docs/building/by-layer/L1/security#adcp-jws-profile), replacing the opaque UUID it previously emitted. Closes #2475.
+
+  **What's signed**
+
+  - Compact JWS with `alg: EdDSA`, `typ: adcp-gov+jws`, and a `kid` published on the aggregated `/.well-known/brand.json` alongside per-tenant transport keys (distinct `kid`, `adcp_use: "governance-signing"`, `use: "sig"`, `key_ops: ["verify"]`).
+  - All 13 spec claims emitted: `iss`, `sub`, `aud`, `iat`, `exp`, `jti` (UUID v7), `phase`, `caller`, `check_id`, `media_buy_id` (conditional), `policy_decisions`, `audit_log_pointer`, and the required audit-layer `plan_hash`.
+  - Intent tokens expire in 15 minutes; execution-phase (`purchase`/`modification`/`delivery`) in 30 days. Fresh signature on every check — no caching across plan revisions.
+
+  **`plan_hash` canonicalization**
+
+  - `base64url_no_pad(SHA-256(JCS(plan_payload)))` with the closed bookkeeping exclusion list applied in code.
+  - Validated bit-exactly against all 11 reference test vectors under `static/compliance/source/test-vectors/plan-hash/`.
+  - Per-revision `planAsSupplied` is retained in `revisionHistory` so historical tokens remain auditable after a subsequent `sync_plans` mutates state.
+
+  **Discovery surfaces**
+
+  - `/.well-known/brand.json` now includes the governance-signing JWK.
+  - New `/.well-known/governance-revocations.json` — signed (`typ: adcp-gov-revocation+jws`) flattened-JSON, empty by design, memoized on a 60-second cadence to prevent unbounded sign work under DoS.
+
+  **Sandbox-only behavior the spec calls out**
+
+  - `aud` defaults to the training agent's own sales tenant URL when `payload.target_seller` is omitted — every storyboard's downstream `create_media_buy` targets that URL, so the binding is honest for the test loop. Production governance agents MUST require buyer-supplied `target_seller` and refuse to issue without one.
+  - When the buyer requests a non-intent phase but omits `media_buy_id`, the token is issued at `phase: intent` rather than emit a structurally-valid-but-step-12-rejected token.
+  - Ephemeral Ed25519 keypair per process (same model as webhook-signing). KMS provisioning is the production answer; sandbox cert-track work is unblocked by the ephemeral pair.
+
+  Cert-track learners can now decode the JWS header, inspect the 13 claims, and verify the signature against the published JWKS — the training agent is a usable test-vector source for the JWS profile.
+
+- c382ec0: Dependency-impact cluster (3.1): media-buy `health` + `impairments[]` surface, resource-level offline states across audience/creative/catalog-item/event-source, `impairment` notification_type, and the foundational snapshot/log protocol contract + persistent webhook contract that ties it together. Two expert review cycles incorporated.
+
+  **Media buy health surface** (#2853, #2855, #2856)
+
+  - New `enums/media-buy-health.json` (`ok` | `impaired`, `default: "ok"`) — orthogonal to `media-buy-status`. A paused/pending/active buy can each be impaired without affecting `status`.
+  - New `core/impairment.json` — package-scoped dependency state change. Materiality: `package_ids` minItems: 1; MUST-strength for audience/event_source/property (cheap 1:N joins), SHOULD for creative/catalog_item (expensive pool joins). Sellers MAY report conservatively when uncertain; MUST NOT report when serving is provably unaffected.
+  - New `enums/impairment-offline-state.json` — canonical offline values (`suspended | rejected | withdrawn | insufficient | depublished`) referenced by `impairment.transition.to`. The `resource_type` ↔ `offline_state` pairing is enforced by `impairment.coherence` (#2859), not at field validation.
+  - New `enums/impairment-reason-code.json` — flat shared enum with per-resource-type valid subset documented in enumDescriptions.
+  - `core/media-buy.json` adds `health` (with `default: "ok"`) and `impairments[]`. Sellers MUST add/remove entries on next sync after the underlying resource transitions, and the snapshot MUST reflect transitions within 5 minutes of `observed_at` regardless of poll cadence.
+  - `enums/notification-type.json` adds `impairment` plus minimal factual enumDescriptions for the four pre-existing values. Webhook payload reuses the `impairment` shape plus the buy's updated `health`.
+
+  **Resource-level offline states** (#2838, #2857, #2858)
+
+  - `enums/audience-status.json` adds `suspended` for seller-initiated offline transitions.
+  - `enums/creative-status.json` enumDescriptions clarify `approved → rejected` is a valid post-approval transition.
+  - `enums/catalog-item-status.json` adds `withdrawn` for seller-initiated removal — distinct from `rejected` (no buyer-side resubmit path).
+  - `core/event-source-health.json` clarifies `insufficient` covers source-offline; disambiguate via `events_received_24h: 0`.
+  - Property depublication verified via brand.json / adagents.json; no per-property status field.
+
+  **Webhook foundation** (#4582 tracks 1–2)
+
+  - New `docs/protocol/snapshot-and-log.mdx` — five-rule contract:
+    - **Two distinct ids** (idempotency_key per-fire; notification_id per-state-event). Same notification_id under different idempotency_keys = re-emission signal.
+    - **Snapshot delta** per push event; no webhook-only state.
+    - **At-least-once delivery**; snapshot is authoritative.
+    - **Either path is complete** — buyers using webhooks reliably and buyers using only GET get the same data. Holds today for state events; partial for data events (#4590 closes the gap for delivery reporting).
+    - **Shared id space** between push and log.
+  - `docs/building/by-layer/L3/webhooks.mdx` "Persistent channel contract" — at-least-once, no-ordering, per-event-type coalescence (5min for general impairment, sub-minute for latency-sensitive fraud/brand-safety subclasses), replay-via-snapshot, mutability, auth renewal, termination.
+  - `docs/media-buy/media-buys/lifecycle.mdx` documents the `health` surface, materiality coverage, reverse-direction rule, `impairment.coherence` invariant, the operational-vs-commercial non-goal, and a remediation-by-reason_code table.
+
+  Additive across the board: new fields, new enum values, new docs. No breaking changes; safe in a minor release. Buyers that exhaustively switch on `media-buy-status` see no change (no new status value); buyers that read `media-buy.health` see the new dependency-health signal alongside their existing `status` handling.
+
+  Refs #2838, #2853, #2855, #2856, #2857, #2858, #4582. Spin-outs: #4586 (defect signals), #4587 (advisory signals). Follow-ups: #4590 (windowed reporting pulls), #4594 (type notification_id on webhook envelope), #2859 (coherence assertion tooling), #2860 (storyboard).
+
+- c9ca76d: `impairment.coherence` — cross-resource invariant tying `media_buy.impairments[]` to the underlying resource state.
+
+  **Rule (lifecycle.mdx § Compliance — expanded)**
+
+  - **Forward.** Every entry in a buy's `impairments[]` MUST reference a resource whose current status is an offline state (`audience: suspended`, `creative: rejected`, `catalog_item: withdrawn`, `event_source: insufficient`, depublished property). Stale impairments on the buy fail the check.
+  - **Inverse.** Any resource in an offline state referenced by a non-terminal buy MUST appear in that buy's `impairments[]`, and the buy's `health` MUST be `impaired` whenever `impairments[]` is non-empty (and `ok` when empty). Stale resources off the buy fail the check.
+  - **Out of scope.** Terminal-status buys (`completed`, `canceled`, `rejected`) MAY remain unreported; materiality is schema-enforced via `impairment.json#/properties/package_ids` `minItems: 1` (#2855) and is not re-checked here.
+
+  **Wiring** (`static/compliance/source/specialisms/*/index.yaml`)
+
+  - Added `impairment.coherence` alongside the existing `status.monotonic` invariant on the five specialisms whose storyboards exercise resource transitions that can drive impairments:
+    - `audience-sync` — audience `suspended`
+    - `sales-catalog-driven` — catalog_item `withdrawn`
+    - `creative-ad-server`, `creative-template`, `creative-generative` — creative `rejected`
+  - Each specialism's invariants block now carries an inline comment describing the cross-resource rule and the not-applicable grading path until #2860 lands the storyboard exercise.
+
+  **Docs**
+
+  - `docs/media-buy/media-buys/lifecycle.mdx § Compliance` — replaces the two-bullet sketch with the precise forward/inverse rules, out-of-scope carve-outs, and the relationship to `status.monotonic`.
+  - `docs/building/verification/compliance-catalog.mdx` — new **Cross-resource invariants** section catalogs `status.monotonic` and `impairment.coherence` with scope and per-specialism applicability.
+
+  Complements `status.monotonic` (single-resource lifecycle observation). Grades `not_applicable` until [#2860](https://github.com/adcontextprotocol/adcp/issues/2860) wires the cross-resource exercise into the relevant specialism storyboards.
+
+  Additive — new invariant on existing specialisms, no breaking changes. Runner support for the `impairment.coherence` invariant ID is the adcp-client follow-up (mirrors the `status.monotonic` rollout pattern from #2664).
+
+  Closes #2859.
+
+- f2364d9: Dependency-impact end-to-end storyboard (`media_buy_seller/dependency_impairment`) — the cross-resource exercise that drives non-NA grading of the `impairment.coherence` invariant ([adcp#2859](https://github.com/adcontextprotocol/adcp/issues/2859)).
+
+  Five phases against the compliance test controller's sandbox:
+
+  1. **setup** — discover a product, create an active media buy, sync a creative with an inline assignment, and force the creative to `approved` for a clean baseline.
+  2. **baseline_healthy** — `get_media_buys` MUST report `health: ok` with empty/absent `impairments[]`.
+  3. **transition_offline** — `comply_test_controller force_creative_status` flips the creative to `rejected` with a rejection reason.
+  4. **verify_impaired** — `get_media_buys` MUST report `health: impaired` with an `impairments[]` entry whose `resource_type: creative`, `resource_id` matches, `package_ids` includes the buy's package, and `transition.to: rejected`. Closes the forward + inverse rules for this transition.
+  5. **recover_and_verify** — flips the creative back to `approved` and reads the buy again; `health` MUST return to `ok` and `impairments[]` MUST be empty. Exercises the biconditional both directions — a seller that leaves stale impairments behind fails this phase and the runner invariant.
+
+  Wired into `protocols/media-buy/index.yaml#requires_scenarios` so every media-buy seller storyboard run grades it. Sellers that don't expose `comply_test_controller force_creative_status` grade `not_applicable` rather than fail.
+
+  Creative-track only today. Audience-track and catalog-track variants are follow-ups pending `force_audience_status` / `force_catalog_item_status` support in the compliance test controller.
+
+  Closes #2860.
+
+- 55bf2fa: spec(creative): add `bills_through_adcp` capability + `BILLING_OUT_OF_BAND` error.
+
+  PR #2879 softened the creative-ad-server conformance so ad servers that bill out of band (flat license, SaaS contract, bundled enterprise — CM360 is the canonical case) stay spec-valid without returning `pricing_options`. Two follow-ups close that loop on the wire:
+
+  - `capabilities.creative.bills_through_adcp` (boolean, default false/absent) on the `get_adcp_capabilities` response — a pre-call discriminator so buyer agents can pre-filter creative agents across a portfolio before establishing an account just to probe pricing. When `true`, buyers can expect `pricing_options` on `list_creatives`, `pricing_option_id`/`vendor_cost` on `build_creative`, and `report_usage` that accepts records against the rate card.
+  - `BILLING_OUT_OF_BAND` (recovery: terminal) on the error-code enum — the standard code for a per-record `report_usage` rejection where the record is well-formed but the account bills via a non-AdCP channel. Distinct from `BILLING_NOT_SUPPORTED` (media-buy `billing`-value rejection) and `BILLING_NOT_PERMITTED_FOR_AGENT` (per-buyer-agent commercial gate) — signals that the entire billing surface is offline for this account, not that a specific value or caller is rejected. The code itself is the discriminator; no `error.details` shape is defined (mirroring `CONFIGURATION_ERROR`).
+
+  Strictly additive — no existing agents break. Agents that don't declare `bills_through_adcp` remain in the probe-to-discover mode buyers already tolerate. Both follow `held-for-next-minor` / 3.1 on the drift registry.
+
+  Closes #2881, #2882. Builds on #2879.
+
+  Files:
+
+  - `static/schemas/source/protocol/get-adcp-capabilities-response.json` — `bills_through_adcp` added to the `creative` block alongside `has_creative_library` / `supports_generation` / `supports_transformation` / `supports_compliance`.
+  - `static/schemas/source/enums/error-code.json` — `BILLING_OUT_OF_BAND` in enum, `enumDescriptions`, and `enumMetadata`.
+  - `scripts/error-code-drift-dispositions.json` — `held-for-next-minor` / `3.1` entry.
+  - `specs/creative-agent-pricing.md` — pre-account-discovery and capabilities-change sections updated.
+  - `static/compliance/source/specialisms/creative-ad-server/index.yaml` — `report_usage` narrative references the standard code (replaces "vendor codes are fine today" placeholder).
+  - `docs/protocol/get_adcp_capabilities.mdx` — capability table row + example.
+
+- c2a8855: Grader: webhook-emission universal now fails agents that haven't published a 9421 webhook-signing JWKS at their `brand.json` `agents[].jwks_uri`. The `signature_validity` phase is required (no longer `optional` / `skip_if hmac_legacy`), and a new `signing_keys_published` precheck phase asserts the JWKS contains a key with `adcp_use: "webhook-signing"` before the signature phase runs. Closes the on-ramp loophole that previously let agents self-declare themselves out of webhook signing via `webhook_auth_mode == 'hmac_legacy'`. Operationalizes the "no new HMAC implementers after date X" enforcement from the RFC 9421 migration plan (#4205).
+
+  New error codes on `signing_keys_published`: `webhook_signing_keys_unpublished` (no JWKS or empty), `webhook_signing_keys_wrong_purpose` (JWKS present but no key with `adcp_use: "webhook-signing"`), `webhook_signing_keys_all_revoked` (all webhook-signing keys revoked).
+
+  Refs #3360, #4205.
+
+- 64ca807: MCP webhook `operation_id` is now the canonical, normative correlation identifier; URL-path parsing is forbidden ([adcp#3554](https://github.com/adcontextprotocol/adcp/issues/3554)).
+
+  Two ambiguities in 3.0 made cross-implementation interop fragile:
+
+  1. The `mcp-webhook-payload.json` description told publishers to "echo" `operation_id` back from the URL but never specified the URL-extraction convention (path segment? query parameter? template?), and the field was not in `required` — so a conformant publisher could legally omit it.
+  2. `docs/building/by-layer/L0/mcp-guide.mdx` marked `task_type` and `operation_id` as **deprecated** in favor of URL-path routing, directly contradicting `webhooks.mdx` (which correctly told receivers not to parse the URL) and the actual server implementation.
+
+  Resolution — every comparable async-notification protocol in ad tech (OpenRTB `nurl`/`burl`, VAST tracking pixels, A2A `PushNotificationConfig`) makes the URL opaque to the entity firing the HTTP call; AdCP now matches that precedent.
+
+  **Normative wire contract:**
+
+  - `operation_id` is now **required** in `mcp-webhook-payload.json`.
+  - `push-notification-config.json` gains an optional `operation_id` field as the canonical buyer→seller registration channel. Sellers MAY reject registrations without it via `INVALID_REQUEST`.
+  - Buyers SHOULD supply `operation_id` via `push_notification_config.operation_id` and SHOULD generate a unique value per task invocation. Buyers MAY additionally embed the same value in the URL path or query as a routing aid for their own HTTP server.
+  - Sellers MUST echo the buyer-supplied `operation_id` verbatim into every webhook payload. Sellers MUST NOT derive `operation_id` by parsing the URL; the URL structure is implementation-defined and opaque to the seller.
+  - Receivers MUST correlate webhooks using the payload field, never URL-path inspection. Buyer-side URL conventions (path templates, query parameters, opaque tokens) are routing aids for the buyer's HTTP server only.
+
+  Updated alongside:
+
+  - `docs/building/by-layer/L3/webhooks.mdx#operation-ids-and-url-templates` carries the full normative wire contract.
+  - `docs/building/by-layer/L0/mcp-guide.mdx` field-listing updated; broken `#best-practice-url-based-routing` anchor removed; deprecated-fields framing replaced with the canonical position.
+  - `docs/building/by-layer/L0/a2a-guide.mdx` "URL-Based Routing" best-practice section rewritten — A2A receivers correlate the same way as MCP receivers (payload field, never URL parsing). Closes the cross-protocol consistency gap a contributor would otherwise hit when reading the two L0 guides side-by-side.
+  - Training-agent webhook emitter (`server/src/training-agent/webhooks.ts`) extracts the buyer-supplied `operation_id` from `push_notification_config.operation_id` and echoes it on the wire, with `task_id` as a fallback when the buyer didn't supply one. The seller-side principal-scoped string (used to key the idempotency-key store) is renamed `deriveWebhookIdempotencyScope` and is never placed on the wire.
+  - Test vectors at `static/test-vectors/webhook-payload-extraction.json` updated to satisfy the tightened payload schema.
+
+  Closes #3554.
+
+- 64ca807: `pushNotificationConfig.url` port semantics: declare unconstrained by default ([adcp#3555](https://github.com/adcontextprotocol/adcp/issues/3555)).
+
+  The 3.0 spec was silent on whether publishers may restrict destination ports on buyer-supplied webhook URLs, leaving SDK authors to choose between two bad defaults: lock to `{443, 8443}` (silently rejects buyers on Tomcat `:9443`, Spring Boot `:4443`, path-routed multi-tenant gateways) or accept any port (weakens defense-in-depth).
+
+  Resolution — the SSRF guard the protocol relies on is the **IP-range check + DNS-rebinding-resistant connect pin** already defined in `security.mdx#webhook-url-validation-ssrf`, not port filtering. Reserved-range checks cover the realistic threat (smuggling traffic to internal services on `10.0.0.0/8`, `127.0.0.0/8`, `169.254.169.254`); port filtering on top of a routable public IP is a marginal defense whose cost (rejecting conformant buyers) typically exceeds its benefit.
+
+  **Normative position** (now stated in `docs/building/by-layer/L1/security.mdx#destination-port-permissive-by-default`):
+
+  - Publishers SHOULD NOT enforce a destination-port allowlist on counterparty-supplied URLs by default. The URL contract is `format: "uri"` only; the protocol does not constrain ports.
+  - Operators who want a hardened destination-port allowlist as defense-in-depth (locked-down enterprise egress) opt in explicitly via SDK or deployment configuration, with `{443, 8443}` as a reasonable hardened-mode starting point.
+  - SDKs that ship a `DEFAULT_ALLOWED_PORTS` constant MUST default it to "no restriction" and surface `{443, 8443}` as an opt-in profile, never as a default.
+  - Sellers that activate hardened mode MUST document the allowed-port set in their operator-facing documentation.
+
+  Schema description in `push-notification-config.json` updated to point at the security-doc section; normative SHOULD NOT lives in `security.mdx` (the right home for SSRF-class guidance) rather than in the schema description field.
+
+  Surfaced by Python SDK foundation audit on `adcp-client-python#297`, which exports `adcp.signing.DEFAULT_ALLOWED_PORTS = {443, 8443}` as opt-in hardening aligned with this recommendation.
+
+  Closes #3555.
+
+- 9d056d3: Buyer-side webhook delivery visibility for AdCP 3.1, landing #4278 alongside #4582 track 4 (standardized log surface). Two new request fields, one new response field, two new shared core schemas, and the canonical pattern documentation that future resources will follow.
+
+  ### Request additions (`get-media-buys-request.json`)
+
+  - `include_webhook_activity` (boolean, default `false`) — when true, each returned media buy MAY include a `webhook_activity` array describing recent reporting and health webhook fires for the calling principal.
+  - `webhook_activity_limit` (integer, 1–200, default 50) — per-buy cap on returned records, most-recent first.
+
+  The two request-field names are now the **canonical opt-in convention** for any AdCP resource exposing `webhook_activity[]` (see snapshot-and-log.mdx § Webhook activity log pattern).
+
+  ### Response addition (`get-media-buys-response.json#/properties/media_buys/items`)
+
+  - `webhook_activity[]` — `$ref`s the new canonical record at `/schemas/core/webhook-activity-record.json`.
+
+  ### New shared core schemas (#4582 track 4)
+
+  - **`/schemas/core/webhook-activity-record.json`** — canonical record shape for a single webhook delivery attempt, intended to be `$ref`'d from any resource read that surfaces a `webhook_activity[]` log. Fields: `idempotency_key` (equals the payload's dedup key — no parallel `delivery_id`), `subscriber_id` (reserved for multi-subscriber configurations; precedent #3009), `fired_at`, `completed_at`, `notification_type` (refs the shared notification-type enum; adopters MUST add their types to that registry rather than minting a parallel enum), `sequence_number`, `attempt` (one record per attempt), `status` (`success` / `failed` / `timeout` / `connection_error` / `pending`), `url` (query+fragment stripped, secret-shaped path segments SHOULD be redacted), `http_status_code`, `response_time_ms`, `payload_size_bytes`, `error_message` (server-side classification only — never bodies or headers), and `ext` (resource-specific extension envelope per the standard AdCP pattern). Nullable fields use the draft-07 union-type idiom (`"type": ["string", "null"]` etc.); the spec's `nullable: true` OpenAPI shorthand is not part of draft-07 and is not used. Top-level `additionalProperties: false` — resource-specific extensions go on `ext`, not as ad-hoc top-level fields. This is a **deliberate departure** from the surrounding convention (every other core schema with an `ext` slot uses `additionalProperties: true`) and is the structural enforcement of the "uniform across resources" promise that justifies the hoist; future schema reviewers should not "fix" it back to `true`.
+  - **`/schemas/core/truncation-sentinel.json`** — universal AdCP sentinel for fields whose content has been truncated due to a size cap. Shape: `{ "_truncation": { "original_size_bytes": N, "preview": "...", "preview_format": "<open string>" } }`. The leading-underscore `_truncation` key is the discriminator — receivers detect a sentinel by testing `'_truncation' in value`, no redundant boolean. `_truncation.additionalProperties: true` so future revisions can add classification fields without a forward-compat break. `preview_format` is an open string with `text` / `json` / `base64` / `xml` / `html` listed as common values; receivers SHOULD treat unknown values as `text`. The description carries the canonical `oneOf` usage example so the first real consumer doesn't reinvent the discriminator convention. Lands now so future RFCs (notably the `include_webhook_payloads` extension) plug into a shared shape; no field uses it today.
+
+  ### Normative rules (#4582 track 4)
+
+  - **Retention is MUST, not SHOULD.** Sellers that surface `webhook_activity[]` MUST retain records for at least 30 days from each record's `completed_at`. For records still in `pending` status the clock runs from `fired_at` until the attempt terminates and then resets to 30 days from `completed_at` — so retry trails do not age out mid-flight. Sellers that cannot honor the floor MUST omit the field entirely rather than return a shorter window. This gives buyers a single retention guarantee they can build debug tooling against, and gives sellers with thin storage a clean opt-out via the three-state presence semantics rather than per-seller-negotiated floors. Resolves #4278 open question.
+  - **Scoping** MUST be calling-principal only even when multiple principals share visibility into the same resource via account-level access.
+  - **One record per attempt.** Single-attempt successes appear as a single record with `attempt: 1`; retry trails appear as multiple records sharing `idempotency_key`.
+  - **Three-state presence.** Field omitted = seller does not surface (no persistence, OR capability surface excludes the relevant webhook channel, OR no registered endpoint for the principal); `[]` = persists but no recent fires; non-empty = actual records. Sellers MUST NOT collapse states.
+  - **URL privacy.** Query string and fragment MUST be stripped. Sellers SHOULD redact path segments matching obvious secret patterns (high-entropy random material, UUID / token shapes).
+  - **`error_message` privacy.** Server-side classification string only — never request headers, response bodies, or buyer-endpoint stack traces.
+
+  ### Documentation
+
+  - New normative section **`docs/protocol/snapshot-and-log.mdx` § Webhook activity log pattern** — names the canonical record, the two request-field conventions, scoping, retention floor, three-state presence semantics, record cardinality, and privacy rules. Includes an explicit **8-item adoption checklist** so future resources have unambiguous MUST hooks. Item 1 is the **notification-channel prerequisite**: adoption requires a registered notification channel for the relevant fire types — per-buy `push_notification_config` (existing) for buy-scoped resources, or the per-account subscription model from #4582 track 3 for resources that outlive a buy. The two are different primitives that fulfill the same prerequisite. Without a channel there are no fires to log, so the rest of the checklist is gated on this item. The earlier media-buy-specific mention now cross-references the pattern. Buyers diagnosing an unexpected omission have two observable signals (`push_notification_config` registration state, seller capability declaration) to discriminate the cause without filing a ticket.
+  - New "Diagnosing missing fires" subsection in `docs/building/by-layer/L3/webhooks.mdx` so buyers triaging missing fires from the transport contract page can find the debug surface.
+  - `docs/media-buy/task-reference/get_media_buys.mdx` documents `include_webhook_activity` / `webhook_activity_limit` / `webhook_activity[]` with field table, status semantics, three-state presence, retention MUST, and a JS+Python "diagnose a webhook delivery problem" example that groups attempts by `idempotency_key` and selects the latest attempt by `attempt` number (robust against iteration order).
+
+  ### Scope of this PR within #4582
+
+  - **Track 1** (snapshot/log duality doc) — already shipped at `docs/protocol/snapshot-and-log.mdx`; this PR extends it with the Webhook activity log pattern section.
+  - **Track 2** (persistent webhook contract) — already shipped at `docs/building/by-layer/L3/webhooks.mdx`; this PR adds the cross-link from the contract page back into the debug surface.
+  - **Track 3** (per-account subscription model) — explicitly **not** in this PR; targeted for 3.2.0 because it introduces a new account-level surface that needs to compose carefully with #3009 (multi-subscriber, 4.0).
+  - **Track 4** (standardized log surface) — **shipped here**: hoisted record schema, universal truncation sentinel, retention MUST resolution, canonical pattern documentation.
+  - **Tracks 5–7** (auth/transport hygiene, dedup edge cases, conformance rendezvous) — separate cadence per the epic.
+
+  ### Dependency chain (informational)
+
+  Track 4's adoption checklist names a notification-channel prerequisite as item 1. The implication: media buys adopt today because their channel (per-buy `push_notification_config`) already exists. Resources that outlive a media buy — creative-lifecycle (#2261), audiences, properties, account-level governance (#1711) — are blocked on track 3 (3.2.0) for the per-account channel. Once track 3 ships, those consumers plug into this pattern's record shape, request fields, scoping, retention floor, and three-state presence — inheriting transport, subscription, and observability from #4582 rather than re-deriving any of them. The #2261 RFC itself scopes to creative-specific event payloads + state-machine transitions; everything else is inherited.
+
+  ### Backwards compatibility
+
+  Both request fields are optional with default `false` / `50`; the response field is optional and absent unless `include_webhook_activity: true` is set AND the seller surfaces fire history for the buy with the required retention floor. Old clients see no change.
+
+  ### Out of scope (future work)
+
+  - **`include_webhook_payloads`** — sensitive opt-in to surface request and response bodies. Carved out as a separate extension because request/response bodies warrant stricter access controls and would consume the new truncation sentinel for size-bounding.
+  - **Operator-facing aggregate views** across principals.
+  - **Cross-subscriber visibility** under #3009 — `subscriber_id` is reserved on the record shape now so #3009 can populate it without a schema break.
+  - **Real-time push** of webhook-activity events.
+  - **Replay tool** (re-fire a past delivery).
+
+  Closes #4278. Lands #4582 track 4.
+
+- a48d619: Add `allowed_values` to `text-asset-requirements.json` and the matching `CREATIVE_VALUE_NOT_ALLOWED` error code. Creative agents can now declare a closed set of permitted string values for a text input slot (e.g., legal- or brand-approved CTAs); conformant implementations MUST reject submissions outside the list with `CREATIVE_VALUE_NOT_ALLOWED`, echoing the offending field path in `error.field` and the allowed list in `error.details.allowed_values` so buyer agents can re-prompt deterministically. The field is optional and additive — existing producers and consumers are unaffected.
+
+  Refs #4331.
+
+- d3bdc28: `comply_test_controller`: `account.sandbox: true` is now **required** on every controller request. The follow-up to #4382 / #3755 — sample_request blocks across all 25 controller call-sites in the storyboard suite have been swept to include the field, and the request schema's `required` array now lists `account` alongside `scenario`. Schema examples updated to match.
+
+  Lint coverage is automatic: the existing `lint-storyboard-sample-request-schema.cjs` runs ajv against every storyboard sample_request, so any new `comply_test_controller` step that omits `account.sandbox: true` fails CI with `required@/:account` and is blocked without an allowlist entry. No new lint code needed — the schema tightening is the gate.
+
+  This operationalizes the (Sandbox) verdict's defense-in-depth: the seller-side persisted-record check is the load-bearing gate, and now the wire format enforces it too. Closes #4383.
+
+- b5d64ea: feat(media-buy): allowed_actions on products, available_actions on buys, structured ACTION_NOT_ALLOWED rejection
+
+  Adds a structured action vocabulary for `update_media_buy` capability discovery. Buyers can pre-flight which mutations are valid on a given buy in its current state instead of learning by mid-flight rejection. Composes with #4425's `requires` predicate grammar for caller-side requirement expression.
+
+  **Schema additions**
+
+  - `media-buy-valid-action` enum extended with finer-grained values: `extend_flight`, `shorten_flight`, `update_flight_dates`, `increase_budget`, `decrease_budget`, `reallocate_budget`, `update_targeting`, `update_pacing`, `update_frequency_caps`, `replace_creative`, `update_creative_assignments`, `remove_creative`, `remove_packages`. The coarse legacy values (`update_budget`, `update_dates`, `update_packages`, `sync_creatives`) are retained for 3.x backwards compatibility and removed in 4.0.
+  - `media-buy-action-mode` enum (new): `self_serve`, `conditional_self_serve`, `requires_proposal`, `requires_approval`.
+  - `action-not-allowed-reason` enum (new): `wrong_status`, `not_supported_on_product`, `not_supported_on_buy`, `mode_mismatch`.
+  - `sla-window` core object (new): optional `response_max` + `completion_max` ISO 8601 durations.
+  - `product-allowed-action` core object (new): `action` + `modes[]` + optional `allowed_statuses[]` + optional `sla` + optional `terms_ref`. Advisory template.
+  - `media-buy-available-action` core object (new): `action` + singular `mode` + optional `sla` + optional `terms_ref`. Authoritative per-buy resolution.
+  - `allowed_actions[]` on `product`: array of `product-allowed-action`.
+  - `available_actions[]` on `get_media_buys`, `create_media_buy`, and `update_media_buy` responses: array of `media-buy-available-action`. The existing `valid_actions[]` field is deprecated in favor of `available_actions[]`; sellers SHOULD populate both during the 3.x deprecation window, consumers MUST prefer `available_actions[]` when both are present, and `valid_actions[]` is removed in 4.0.
+  - `ACTION_NOT_ALLOWED` error code: populated with `attempted_action`, `reason`, and `currently_available_actions` in `error.details` so buyer SDKs can offer recovery without a separate `get_media_buys` round-trip. Typed details schema at `error-details/action-not-allowed.json`.
+  - `enumMetadata` on `media-buy-valid-action`: each entry carries `update_fields` (dotted paths into `update_media_buy` body) so SDKs and codegen can dispatch from schema metadata rather than parsing the field-mapping table. Legacy coarse values additionally carry `deprecated: true` and `rollup` (the finer-grained values that supersede them) so SDKs can hide deprecated values when rollup targets are present in the same payload.
+  - `allowed_actions[]` and `available_actions[]` arrays are uniquely keyed by `action`; sellers MUST NOT emit two entries with the same `action` value. Predicate evaluators consuming dotted paths like `available_actions.extend_flight.sla.response_max` MUST index by `action`.
+
+  **Documentation**
+
+  `docs/media-buy/task-reference/update_media_buy.mdx` adds the normative action → field mapping table (each action's exact `update_media_buy` fields), the mode table, and the relationship between flat `valid_actions[]` and structured `available_actions[]`.
+
+  **Composition with #4425**
+
+  The `requires` predicate grammar in #4425 queries `available_actions[]` as a first-class field. Field-level constraint metadata (bounds, max deltas) is out of scope for v1 and the natural home is `requires` rather than a parallel grammar. Duration predicates (e.g. `lte` on SLA `response_max`) extend the predicate vocabulary; tier-based SLA expression (`fast` / `standard` / `slow`) remains a possible alternative if the WG prefers to stay inside `equals`/`in`.
+
+  Refs #4480, #4425.
+
+- 0d7452e: feat(compliance): add `media_buy_seller/performance_buy_flow` capability-gated scenario (closes #4569)
+
+  A non-guaranteed seller that advertises `media_buy.conversion_tracking` now has its performance-buy path certified end-to-end. The new scenario gates on the conversion_tracking capability via `requires_capability: present: true` (runner support landed in `@adcp/client` 7.6.0) — sellers without the capability grade `not_applicable`.
+
+  The scenario verifies the dots actually connect when a seller claims conversion tracking:
+
+  - `sync_event_sources` returns a usable `event_source_id`.
+  - `create_media_buy` with an event-kind `optimization_goal` (CPA target) referencing the registered source is accepted.
+  - `create_media_buy` with a goal referencing an unregistered `event_source_id` is rejected with `INVALID_REQUEST` and `error.field` set to the offending path — silent acceptance is a façade.
+  - `log_event` against the bound source is forwarded upstream (anti-façade `upstream_traffic` assertion).
+  - `get_media_buy_delivery` returns first-class conversion metrics: `conversions` and `cost_per_acquisition` at the buy level. Per-creative attribution is intentionally deferred to a follow-up scenario because real adopters report at differing granularities (per-line for retail-media, per-campaign for MMP-mediated mobile, per-placement for CTV); requiring per-creative here would fail honest implementations.
+
+  ROAS (`target.kind: per_ad_spend`) and value-max (`target.kind: maximize_value`) are deliberately out of scope here — many honest conversion-tracking sellers (broadcast TV, upper-funnel video, signal-only) don't compute return-on-ad-spend. ROAS gets its own scenario gated on a separate `supported_target_kinds` capability bit ([#4639](https://github.com/adcontextprotocol/adcp/issues/4639)).
+
+  This is the first scenario in a broader capability-claim contract pattern tracked under [#4637](https://github.com/adcontextprotocol/adcp/issues/4637): every non-trivial capability a seller declares should have a `requires_capability`-gated scenario proving the claim is honest end-to-end.
+
+  **Added to `sales-non-guaranteed.requires_scenarios`.**
+
+- c9ca76d: Windowed pull recovery on `get_media_buy_delivery` — closes [snapshot-and-log](docs/protocol/snapshot-and-log.mdx) Rule 4 for data-bearing events.
+
+  **Capability** (`core/reporting-capabilities.json`)
+
+  - New `windowed_pull_granularities` (array of `reporting-frequency` enum values). Capability-scoped MUST: sellers MUST honor `time_granularity` pulls at any granularity declared here. Sellers MAY emit higher-frequency webhooks than they pull (e.g., stream-tap webhook with warehouse pulls only at daily); buyers see the gap up front via the capability.
+
+  **Request** (`media-buy/get-media-buy-delivery-request.json`)
+
+  - New `time_granularity` (reporting-frequency enum: `hourly` | `daily` | `monthly`) and `include_window_breakdown` (boolean). When both are set, the response returns per-window delivery slices shape-aligned with `reporting_webhook` payloads at the same granularity.
+
+  **Response** (`media-buy/get-media-buy-delivery-response.json`)
+
+  - New `media_buy_deliveries[].windows[]` array. Each slice carries `window_start`, `window_end`, `totals` (delivery-metrics), optional `by_package`, `is_final`, and `measurement_window`. Slices are ordered ascending and contiguous over the requested date range. Buyers reconcile missed webhooks by joining on `(media_buy_id, window_start)`.
+
+  **Error code** (`enums/error-code.json`)
+
+  - New `UNSUPPORTED_GRANULARITY` for pulls outside the declared `windowed_pull_granularities`. Sellers SHOULD echo the supported set in `error.details.supported_granularities`. Recovery: correctable.
+
+  **Spec** (`docs/protocol/snapshot-and-log.mdx`)
+
+  - Rule 4 promoted from SHOULD to MUST for capability-declared granularities. The contract holds within the seller's declared parity set; honest declaration of asymmetric webhook-vs-pull frequencies is in scope.
+
+  Additive across the board: new request fields are optional, new response array is opt-in via `include_window_breakdown`, new capability defaults to empty (preserves current behavior — cumulative date-range pulls only). No breaking changes; safe in a minor release.
+
+  Closes #4590. Anchors snapshot-and-log Rule 4 alongside the existing transport-layer log surface ([#4278](https://github.com/adcontextprotocol/adcp/issues/4278)).
+
+- c9ca76d: Type `notification_id` as a first-class envelope field — closes a Rule 1 ambiguity on the webhook envelope contract.
+
+  **Schema** (`core/mcp-webhook-payload.json`)
+
+  - New optional top-level `notification_id` (string, 1–255 chars). Description anchored on snapshot-and-log Rule 1: stable across re-emissions, distinct from the per-fire `idempotency_key`. Population is event-shape-dependent — present on state-shaped events (equals the resource's stable id, e.g., `impairment_id`); absent on point-in-time data events (e.g., delivery report fires) per Rule 1.
+
+  **Cross-references** (`enums/notification-type.json`)
+
+  - Each enumDescription now declares its per-type `notification_id` population:
+    - `impairment` → `impairment.impairment_id` (stable across re-emissions and the closing fire)
+    - `scheduled` / `final` / `delayed` / `adjusted` → absent (point-in-time data events; dedupe by `idempotency_key` only)
+  - Future notification types declare per-type population the same way.
+
+  **Spec**
+
+  - `docs/building/by-layer/L3/webhooks.mdx` — removes the "or the equivalent event-scoped id surfaced in the payload" hedge in the persistent-channel delivery-semantics block; receivers MUST track `notification_id` for state-shaped events.
+  - `docs/protocol/snapshot-and-log.mdx` — Rule 1 forward-reference replaced with a direct anchor to the envelope schema and the per-type enumDescriptions.
+
+  Additive — new field is optional and existing senders/receivers continue to validate. Receivers consuming the envelope from a strictly-typed SDK gain `notification_id` at the type level instead of having to read prose.
+
+  Closes #4594. Follow-up to #4588 (snapshot-and-log Rule 1 prose) and the impairment cluster.
+
+- 67aaaac: feat(compliance): audience_buy_flow + event_dedup_flow capability-gated scenarios; training-agent audience_id validation
+
+  Two new scenarios in the capability-claim contract pattern (#4637), both added to `sales-non-guaranteed.requires_scenarios`:
+
+  - `media_buy_seller/audience_buy_flow` — gated on `media_buy.audience_targeting` presence. Certifies `sync_audiences` → bound `audience_id` in targeting → unbound id rejected → delivery against an audience-targeted buy. Sibling to `performance_buy_flow` on the audience side; the unbound-id rejection is the discriminating assertion.
+
+  - `media_buy_seller/event_dedup_flow` — gated on `media_buy.conversion_tracking.multi_source_event_dedup` equals true. Certifies that the same `event_id` from two registered event sources attributes to one conversion, not two. Sellers without `multi_source_event_dedup` grade `not_applicable` — the bit gates the scenario; the cumulative-count check is the assertion.
+
+  Training-agent fix: `create_media_buy` now rejects `targeting_overlay.audience_include` / `audience_exclude` entries whose `audience_id` was never registered via `sync_audiences`, with `INVALID_REQUEST` and `error.field` set to the literal JSONPath-lite path of the offending entry. Mirrors the `event_source_id` validation pattern from #4654. `sync_audiences` itself is now wired through the training agent (legacy `/mcp` and v6 `/sales/mcp` via `AudiencePlatform`) so adopters can run the audience scenario against the reference implementation.
+
+  Three sibling product-level scenarios (reach, clicks, completed_views) remain blocked on #4651 product-level capability gating RFC.
+
+- fff0e2a: feat(compliance): metric-mode (reach/clicks/completed_views) + ROAS capability-gated scenarios using contains: matcher
+
+  Four new scenarios in the capability-claim contract pattern (#4637), all gated via the `contains:` matcher (shipped in @adcp/client 7.70 — adcp-client#1817), all added to `sales-non-guaranteed.requires_scenarios`:
+
+  - `media_buy_seller/performance_buy_flow_roas` — gated on `media_buy.conversion_tracking.supported_targets` containing `per_ad_spend` (#4639). Certifies that sellers advertising ROAS optimization accept event-kind goals with `target.kind: per_ad_spend` and `value_field` populated, reject ROAS goals that omit `value_field` on every event source entry, and report `conversion_value` and `roas` on delivery alongside `conversions` and `cost_per_acquisition`. Sibling to `performance_buy_flow` on the value side.
+
+  - `media_buy_seller/reach_buy_flow` — gated on `media_buy.supported_optimization_metrics` containing `reach` (#4669). Certifies that sellers advertising reach optimization accept metric-kind goals with `metric: reach`, a `reach_unit` from the product's `metric_optimization.supported_reach_units`, and an optional `target_frequency` band; reject unsupported `reach_unit` values; and report `reach` and `frequency` on delivery.
+
+  - `media_buy_seller/clicks_buy_flow` — gated on `media_buy.supported_optimization_metrics` containing `clicks` (#4669). Certifies that sellers advertising click optimization accept metric-kind goals with `metric: clicks` and a `cost_per` target, and report `clicks` and `cost_per_click` on delivery. No rejection arm — clicks is universal in semantics with no obvious unbound-id surface.
+
+  - `media_buy_seller/completed_views_buy_flow` — gated on `media_buy.supported_optimization_metrics` containing `completed_views` (#4669). Certifies that sellers advertising completion optimization accept metric-kind goals with `metric: completed_views` and a `view_duration_seconds` in the product's `metric_optimization.supported_view_durations`; reject unsupported `view_duration_seconds` values (per `optimization-goal.json:50-53`, silent rounding creates measurement discrepancies); and report `completed_views` and `completion_rate` on delivery.
+
+  All four scenarios grade `not_applicable` against the embedded training agent today — the training agent doesn't declare `supported_targets` or `supported_optimization_metrics` and therefore cannot claim these optimization kinds. This is the correct anti-façade hygiene per the `event_dedup_flow` precedent (#4664): an agent that doesn't claim a capability is not held to its scenario. The training agent stays honest by NOT claiming what it can't do; production adopters opt in by declaring the capability bits.
+
+  Refs: #4637 (meta), #4639 (`supported_targets`), #4669 (`supported_optimization_metrics`), #4642 (CPA scenario precedent), #4664 (`event_dedup_flow` precedent), #4651 (product-level capability gating), adcp-client#1817 (`contains:` matcher).
+
+- e4587be: feat(schemas): add `supported_targets` to `conversion_tracking` capability.
+
+  The seller-level `conversion_tracking` capability object on `get_adcp_capabilities` has no way to declare which event-goal `target.kind` values it can compute against. Today the spec requires sellers to reject `target.kind: per_ad_spend` event goals when no `event_sources[]` entry carries `value_field` (`static/schemas/source/core/optimization-goal.json`), but buyers have no pre-submission signal — they discover the constraint only at `create_media_buy` rejection time.
+
+  `supported_targets` is an optional array on the existing `conversion_tracking` object, enum-constrained to `cost_per | per_ad_spend | maximize_value`. Named to parallel the product-level `metric_optimization.supported_targets` — same concept (which target kinds are supported), one at seller-capability granularity and one at product granularity. Buyers filter their event-goal shape against this list before submission; sellers MUST reject goals whose `target.kind` is not listed. When omitted, only target-less event goals (maximize conversion count within budget) are guaranteed.
+
+  Purely additive and backward-compatible — no existing field changes, no requireds. Unblocks a future `performance_buy_flow_roas` storyboard scenario (capability-gated) without coupling that scenario to this schema PR.
+
+  Files:
+
+  - `static/schemas/source/protocol/get-adcp-capabilities-response.json` — new optional `supported_targets` property on the `conversion_tracking` object.
+
+  Refs #4569, #4637. Closes #4639.
+
+- 93e570b: feat(compliance): frequency_cap_enforcement capability-gated scenario
+
+  New scenario in the capability-claim contract pattern (#4637), added to `sales-non-guaranteed.requires_scenarios`:
+
+  - `media_buy_seller/frequency_cap_enforcement` — gated on `media_buy.frequency_capping` presence (#4640 / #4670). Certifies that a seller advertising frequency_capping accepts a package-level `frequency_cap` (cap-form: `max_impressions` + `per` + `window`) on `create_media_buy` and, after simulated delivery, reports `totals.reach` + `totals.frequency` on `get_media_buy_delivery` with the observed frequency at-or-below the requested cap. Cap-form is the assertion target because it declares the numeric ceiling whose enforcement this scenario verifies; cooldown-form `suppress` is a separate semantic and not exercised here.
+
+  Runtime-enforcement scenario — structurally simpler than the goal-mode scenarios (audience_buy_flow, performance_buy_flow). No rejection arm: `frequency_cap` is a numeric constraint, not a pointer to a registered resource, so there is no unbound-id analogue to reject against. The discriminating assertion is the observed frequency in delivery totals — a seller that silently drops the cap would deliver to its natural frequency distribution and overshoot.
+
+  The observed-frequency-within-cap assertion uses `field_less_than` with a literal `value: 3.01` against a `max_impressions: 3` cap. The storyboard-schema check enum exposes `field_less_than` (strict less-than) as the only single-step numeric-comparison matcher today; a native `<=` / `field_at_most` matcher does not exist. The 0.01 epsilon lets the assertion target the cap literal without rejecting honest sellers that report frequency at exactly 3.0. A runner extension adding `field_at_most` (storyboard schema + runner update) would let this drop to `value: 3` without the epsilon — captured here as a soft follow-up; the cap-enforcement signal is already discriminating without it.
+
+  No training-agent changes — the training agent does not declare `frequency_capping` today, so the scenario grades `not_applicable` against the reference implementation and CI passes. Same anti-façade pattern as the other capability-gated scenarios: the bit gates the scenario, the assertion targets the runtime behavior that the bit commits to.
+
+  Refs: #4637 (capability-claim meta), #4640 (capability bit), #4670 (frequency_capping shipping PR).
+
+- 72dc776: feat(schemas): add media_buy.frequency_capping capability declaration (closes #4640)
+
+  Sellers can now declare frequency-capping support in get_adcp_capabilities. Presence of the object means the seller honors `targeting.frequency_cap` and MUST reject caps they cannot enforce rather than silently dropping them.
+
+  Two optional sub-fields let buyers pre-flight validate before submitting:
+
+  - `supported_per_units` — entity granularities (devices, individuals, etc.) from reach-unit.json
+  - `supported_window_units` — duration units (hours, days, campaign) from duration.json
+
+  `enforces_within` from the original RFC was dropped — no SSP can back that attestation cleanly. Per-product overrides for mixed addressable/non-addressable inventory are a likely follow-up.
+
+  A capability-gated `frequency_cap_enforcement` storyboard scenario lands separately under the capability-claim contract pattern (#4637).
+
+- 7b5734e: feat(schemas): add media_buy.supported_optimization_metrics seller-level summary (closes #4651)
+
+  Sellers can now declare which optimization metrics they support at the seller level, mirroring the product-level `metric_optimization.supported_metrics` enum. Buyer agents get a single discoverable rollup for pre-flight metric filtering; storyboard scenarios get a gate path they can use with `requires_capability` to skip sellers that don't support a metric (e.g., reach_buy_flow, clicks_buy_flow, completed_views_buy_flow).
+
+  Sellers MUST keep this in sync with their product catalog — values appear here only if at least one product supports them. Per-product inspection via `metric_optimization.supported_metrics` remains the source of truth for buy-time targeting; this is a seller-level discoverability convenience.
+
+  Unblocks the metric-buy-mode storyboards under the capability-claim contract pattern (#4637). Those scenarios additionally require a `contains:` matcher on `requires_capability` (filed against adcp-client).
+
+- 8650fb0: New `media_buy_seller/dependency_impairment_cardinality` scenario — pressure-tests the `impairment.coherence` inverse rule under cardinality. The base scenario tests forward + inverse + health-iff with one creative on one package, which a buggy seller can pass by emitting any impairment entry whose `resource_id` matches a known-rejected creative. This scenario asserts the seller emits the **right number** of entries, each pointing at the **right resource**.
+
+  Five phases, two creatives (A, B) on two packages (package_a, package_b):
+
+  1. **setup** — create buy with two packages, sync both creatives, assign each to its own package, baseline both at `approved`. Cardinality 0.
+  2. **reject_first_cardinality_one** — force A to rejected. Assert exactly one impairment, `resource_id: A`, `package_ids` contains `package_a` only. Catches sellers that emit `package_ids: [package_a, package_b]` (over-scoping) or duplicate entries.
+  3. **reject_second_cardinality_two** — force B to rejected. Assert two impairment entries. Catches sellers that merge entries.
+  4. **recover_first_via_swap** — swap `package_a` binding from A to fresh creative C. Cardinality back to 1. Catches sellers that don't decrement on swap recovery.
+  5. **recover_second_via_swap** — swap `package_b` binding from B to fresh creative D. Cardinality back to 0.
+
+  Failure modes caught beyond the base scenario:
+
+  - Wrong resource_id on an impairment (right cardinality, wrong target).
+  - Single impairment with `package_ids` inflated to both packages when only one creative is rejected.
+  - Failure to decrement `impairments[]` when an impairment clears partially via swap recovery.
+
+  Wired into `protocols/media-buy/index.yaml#requires_scenarios`. Sellers without `comply_test_controller force_creative_status` or without multi-package support grade `not_applicable`. Same capability gating as the base scenario (`capabilities.media_buy.impairment_propagation: "snapshot"` required for grading).
+
+  Closes #4681.
+
+- 8650fb0: Rewrite `media_buy_seller/dependency_impairment` phase 5 to use **swap-assignment** as the canonical recovery vector instead of same-ID re-approval. In production, buyers rarely re-approve a rejected creative on the same ID — they ship a corrected asset under a new ID and update the package's `creative_assignments`. The previous scenario modeled an uncommon flow and would have failed sellers whose review pipeline treats `rejected` as a hard wall (a legitimate design).
+
+  New phase 5 sequence:
+
+  1. Sync a second creative (B, approved) into the library — not yet assigned.
+  2. Force B to `approved` baseline via `comply_test_controller`.
+  3. Call `update_media_buy` with `packages[].creative_assignments` (replacement semantics per `package-update.json`) to swap the package's binding from A (rejected) to B (approved).
+  4. Read the buy — `health: ok`, `impairments[] empty`. Creative A's library status stays `rejected` but A is no longer a dependency of any package on this buy, so the impairment clears.
+
+  Scenario `version` bumped 1.0.0 → 2.0.0 to mark the recovery semantics change. `required_tools` adds `update_media_buy`. Narrative explicitly notes that same-ID re-approval is covered by a future opt-in sibling scenario (`media_buy_seller/dependency_impairment_reapprove_recovery`) for sellers whose review flow supports the reinstatement path.
+
+  Closes #4682.
+
+- 8650fb0: New capability `capabilities.media_buy.impairment_propagation` on `get_adcp_capabilities` — sellers declare how they propagate dependency-resource impairments (creative rejection, audience suspension, catalog withdrawal, event source insufficient, property depublication) to buyers.
+
+  Three postures, each a real-world pattern:
+
+  - **`snapshot`** (default) — seller populates `media_buy.health` and `media_buy.impairments[]` on `get_media_buys` reads. The `impairment.coherence` compliance assertion grades the propagation. Premium guaranteed sellers tend toward this.
+  - **`webhook_only`** — seller fires `notification-type: impairment` webhooks but does NOT mirror the impairments on the buy snapshot. Buyers reconcile state from the push channel alone. High-throughput SSPs / DSPs tend toward this when state lives in the event stream.
+  - **`out_of_band`** — seller propagates outside the AdCP protocol surface entirely (email to trafficker, dashboard, partner-specific notification feed). Long-tail and enterprise-bundled platforms tend toward this.
+
+  Sellers declaring `webhook_only` or `out_of_band` are not graded by the `impairment.coherence` storyboard scenarios (`dependency_impairment`, `dependency_impairment_cardinality`) — those grade `not_applicable` for those postures. Their compliance bar is the webhook contract or the offline agreement, not snapshot coherence.
+
+  Docs: `lifecycle.mdx § Compliance` extended with a paragraph describing the capability and how it gates the snapshot-coherence rules. Each posture documented as a legitimate operational pattern, not a workaround.
+
+  Runtime gating in the compliance runner is the adcp-client follow-up — once the runner reads the capability and grades `not_applicable` accordingly, the storyboard scenarios will skip cleanly on `webhook_only` / `out_of_band` sellers. Spec-side declaration ships in this PR; runner-side `not_applicable` enforcement tracked in the adcp-client follow-up.
+
+  Closes #4683.
+
+- 4d4c9a0: Restructure `capabilities.media_buy.impairment_propagation` from a single-value enum to `capabilities.media_buy.propagation_surfaces` (non-exclusive array). The enum couldn't express the common case where a seller propagates impairments on both the buy snapshot AND fires webhooks (GAM, FreeWheel, CM360) — the previous shape forced a choice between `snapshot` and `webhook_only`, which created an incentive to declare `webhook_only` and dodge the snapshot-coherence bar even when the seller actually does both. The array shape lets sellers declare `["snapshot", "webhook"]` honestly.
+
+  Surface values:
+
+  - **`snapshot`** — `media_buy.health` + `media_buy.impairments[]` mirror impairments on `get_media_buys` reads. Graded by `impairment.coherence` storyboards when declared.
+  - **`webhook`** — `notification-type: impairment` webhooks fire via `push_notification_config`. Graded by the persistent-channel webhook contract.
+  - **`out_of_band`** — propagation via channels outside the AdCP protocol surface (email, dashboard, partner-specific feeds). Compliance bar is the offline agreement, not a protocol assertion. Sellers with a non-AdCP-field mapping gap (e.g., `media_buy.delivery_status_detail` instead of `media_buy.health`) SHOULD document the mapping rather than declare `out_of_band` — the spec's gap is what this value legitimately covers.
+
+  Default when absent: `["snapshot"]` (preserves current snapshot-coherence contract for sellers that don't declare).
+
+  Storyboard gating: `impairment.coherence` scenarios (`dependency_impairment`, `dependency_impairment_cardinality`) grade `not_applicable` when `propagation_surfaces` does not include `"snapshot"`. Sellers declaring `["snapshot", "webhook"]` are graded on the snapshot surface here and on the webhook contract separately.
+
+  Pre-release breaking change to the freshly-shipped `impairment_propagation` enum (landed in PR #4685 but unreleased — 3.1.0 GA is 2026-05-29). No deprecation cycle needed; sellers migrating from a pre-release adoption translate single values to one-element arrays.
+
+  Closes #4686.
+
+- 56b9b63: feat(compliance): per_creative_attribution capability bit + scenario
+
+  New capability bit and scenario in the capability-claim contract pattern (#4637), landing the deferred per-creative conversion attribution work from #4642 / #4725.
+
+  - `media_buy.conversion_tracking.per_creative_attribution` (boolean, defaults to false) — `static/schemas/source/protocol/get-adcp-capabilities-response.json`. Declares whether the seller can attribute conversions to specific creatives within a package and surface that breakdown via `media_buy_deliveries[].by_package[].by_creative[].conversions` in `get_media_buy_delivery`. Optional; omission means `false` and is backward-compatible.
+  - `media_buy_seller/per_creative_conversion_attribution` — new scenario gated on `media_buy.conversion_tracking.per_creative_attribution: true`, added to `sales-non-guaranteed.requires_scenarios`. Registers two distinct display creatives via `sync_creatives`, creates a media buy whose single package's `creative_assignments` references both, logs two purchase events against the bound event source, simulates delivery, and asserts `by_package[0].by_creative[0..1].{creative_id,conversions}` are populated. The second-row assertion is the asymmetry check that separates honest per-creative attribution from a single-row façade collapsing attribution to whichever creative the seller tracked first.
+
+  Closes the gap deliberately left by `performance_buy_flow` (#4642), whose narrative explicitly defers per-creative attribution: honest adopters report at differing granularities — social platforms per-ad, retail-media networks (Criteo, Amazon Ads) per-line, MMP-mediated mobile (post-iOS-14) per-campaign / per-ad-set, broadcast and CTV performance products per-placement. Requiring per-creative in the base CPA scenario would have failed those honest implementations. The bit gates the scenario; sellers that don't advertise it grade `not_applicable`.
+
+  `log_event`'s payload (`core/event.json`) does NOT carry `creative_id` — attributing each event back to a specific creative is the seller's internal click / view-through correlation, not the buyer's. The scenario logs two events with distinct `event_ids` and relies on the seller's correlation to spread `simulate_delivery`'s `conversions` count across the two assigned creatives in the `by_creative[]` breakdown.
+
+  No training-agent changes — the training agent does not declare `per_creative_attribution`, so the scenario grades `not_applicable` against the reference implementation and CI passes. Same anti-façade pattern as `event_dedup_flow` (#4664) and `frequency_cap_enforcement` (#4640): the bit gates the scenario, the assertion targets the runtime behavior the bit commits to.
+
+  Refs: #4725 (capability bit + scenario), #4637 (capability-claim meta), #4642 (performance_buy_flow that deferred this), #4639 (supported_targets bit for the sibling ROAS gate).
+
+- 63e58c3: spec(conformance): AAO Verified — one brand mark, two qualifiers (Spec) and (Live)
+
+  Adds **AAO Verified** as the public trust mark for AdCP agents, with two composable qualifiers in parens — **(Spec)** and **(Live)** — that an agent can hold either or both:
+
+  - **AAO Verified (Spec)** — your AdCP wire format matches the spec. Storyboards run against your test-mode endpoint on AAO's compliance heartbeat. Issued automatically when storyboards pass for the agent's declared specialisms + active AAO membership.
+  - **AAO Verified (Live)** — AAO has observed real production traffic flowing through your agent. The compliance engine continuously watches delivery against your live ad-server integration over a 7–14 day rolling window. Lights up in 3.1 once the canonical-campaign runner is operational; the eight-check observability machinery already ships.
+
+  **(Spec) and (Live) are independent.** Each axis demonstrates conformance through different evidence — (Spec) via simulated interactions against a test endpoint, (Live) via observed real traffic that exercises wire format, filters, lifecycle, and scope through the eight checks. Sellers without a test-mode endpoint (SDK-built agents, production-only platforms) can earn (Live) directly. The two qualifiers share one brand mark — buyers learn one name, the qualifier in parens names which axis was earned.
+
+  Earlier drafts used "AdCP Conformant" + "AAO Verified" as two distinct mark names (and earlier still, "Tier 1 / Tier 2"). The single-brand-with-qualifiers framing is cleaner: a test agent earning **Verified (Spec)** is a complete claim, not a "junior" tier.
+
+  Seller obligation for (Live): designate a compliance account with real live campaigns (PSA / remnant / house / genuine revenue all qualify) and grant the `attestation_verifier` scope (#2964) to the AAO compliance engine. Eight observable checks run over the rolling window. Path B (brownfield) has two first-class forms — B1 polling-only, B2 webhook-attached. Mark lifecycle: continuous observation, auto-expiring on signal degradation, no one-shot pass.
+
+  Closes #2965. Depends on #2964 (`attestation_verifier` scope + RBAC error codes) and the merged #2963 account-ownership tightening. Multi-subscriber webhooks (which relax the dedicated-tenant requirement on Path B2) tracked for 4.0 in #3009.
+
+- 63e58c3: spec(accounts): caller-scope introspection via per-account `authorization` on sync/list + RBAC error codes
+
+  Caller-scope authorization model for AdCP. Vendor agents (media-buy, signals, governance, creative, brand) attach an optional `authorization` object to each per-account entry in `sync_accounts` and `list_accounts` responses — describing `allowed_tasks`, per-task `field_scopes`, an optional standard `scope_name`, and an optional `read_only` flag. Absence means the vendor agent does not advertise introspectable scope; callers MUST NOT infer access from absence. Conceptually analogous to RFC 7662 OAuth 2.0 Token Introspection, specialized for AdCP's task-and-field authorization model and folded into existing account discovery rather than split into a new task.
+
+  Standard named scope `attestation_verifier` is spec-mandated (binds to the AAO Verified (Live) qualifier; Media Buy Protocol). Other scope names are vendor-specific and MUST use the `custom:` prefix so a typo of the standard value fails schema validation. Three new error codes surface RBAC decisions that previously had no standard code: `SCOPE_INSUFFICIENT`, `READ_ONLY_SCOPE`, `FIELD_NOT_PERMITTED`. `FIELD_NOT_PERMITTED` MUST populate `error.field`; `SCOPE_INSUFFICIENT` SHOULD carry an `introspection_hint` pointing at where to re-read scope. All four authz codes classify as `correctable` but are NOT agent-autonomous (scope broadening requires operator intervention) — agents SHOULD surface rather than auto-retry.
+
+  Identity binding, refresh cadence, and consistency are normative: the authorization object is scoped to `(caller identity, account_id)` at read time; vendor agents MUST resolve identity from the authenticated request (not client-supplied fields) and reflect operator-initiated scope changes within 300 seconds. Sequential reads within the refresh window MUST return identical authorization objects (modulo operator-initiated changes) — flicker from load-balanced or eventually-consistent backends is non-conformant.
+
+  Closes #2964.
+
+- 1e76c74: spec(brand): `account` on AcquireRights/UpdateRights + governance-bound CPM projection rule
+
+  Coupled spec gaps surfaced while validating a multi-tenant + multi-specialism hello adapter (per #3918):
+
+  1. **`acquire_rights` and `update_rights` accept `account: AccountReference`.** Governance-aware brand agents need brand+operator (or `account_id`) to look up any governance agent previously bound via `sync_governance`. The brand-rights compliance storyboard already sends `account: { brand, operator }` on the wire for `acquire_rights`, but the schema didn't define the field — adapters were falling back to `req.buyer.domain` (the brand, not the operator) for account resolution. `update_rights` had the same shape gap and is also a modification-phase governance trigger per the campaign-governance spec. Both fields are optional, follow the same shape `create_media_buy` uses.
+
+  2. **CPM-projection MUST broadened to cover the bound path on `acquire_rights`.** `acquire-rights-request.json` previously required `campaign.estimated_impressions` only when the request carried an intent-phase `governance_context` token AND the pricing option was CPM. Brand agents that resolve their governance binding via `sync_governance` (no inline token) still project CPM commitment — and "implementer-chosen defaults are non-conformant" applies equally there. The MUST now covers both paths: the request is governance-aware whenever an inline `governance_context` is present OR `account` resolves to an account with a bound governance agent. Non-CPM pricing options remain unaffected. The equivalent commit-delta projection rule for `update_rights` is left for a follow-up — it requires designing the delta semantics (impression_cap delta vs. pricing_option-switch delta) and is not yet normative.
+
+  3. **Inline-token-wins precedence.** When both an inline `governance_context` token and a bound governance agent are present on the same request, the inline token wins. The token is per-request, JWS-bound to a specific plan, and is the primary correlation key; the bound agent is the resolver fallback. Stated in the `account` field descriptions and in the `acquire_rights` task reference.
+
+  4. **`sync_governance` doc-comment clarifies account-scoped binding.** Adopters were reading the existing description as ambiguous on whether the binding could vary per plan inside the same account. The wire offers no field for per-plan governance agents (and `maxItems: 1` plus the singular `governance_context` envelope foreclose it). Description now states explicitly: binding is account-scoped, not plan-scoped; a single bound agent owns the lifecycle for every plan on the account; `plan_id` is threaded through `check_governance` for per-plan routing inside the bound agent, not at the registration layer.
+
+  Also fixes a stale anchor in the `acquire_rights` validation prose (`#buyer-side-governance-invocation` → `#spend-commit-invocation`).
+
+  Closes the wire-schema items on #3918 (`account` on acquire_rights/update_rights, broadened MUST, `plan_id` ambiguity). The two items deliberately not included: `plan_id` as a sync_governance field (conflicts with the documented account-wide binding), and loosened HTTPS pattern (better solved in the storyboard runner than by relaxing the wire spec).
+
+- 556edf3: Extend `check:platform-agnostic` lint to cover enum and const values; fix `brand.json` platform-agnosticism violation.
+
+  **Lint extension (`tests/check-platform-agnostic.cjs`):** adds enum/const-value scanning alongside the existing property-name check. Uses a path-qualified `ENUM_VALUE_ALLOWLIST` so the same vendor token can be legitimate in one enum (e.g., `roku` in `enums/genre-taxonomy.json`) but a violation in another. Pre-compiles vendor-token regexes. Skips `examples` arrays (user-data samples, not normative definitions). Title/description text intentionally excluded — vendor names in prose are permitted per spec-guidelines.
+
+  **Schema fix (`static/schemas/source/brand.json`):** removes the single-value enum `["openai_agentic_checkout_v1"]` from `product_catalog.agentic_checkout.spec` and replaces it with a free-form `string`. The enum encoded a specific vendor's checkout API version as a normative discriminator, violating the platform-agnosticism rule in `docs/spec-guidelines.md`. Non-breaking: existing data using `"openai_agentic_checkout_v1"` remains valid.
+
+  **Note:** `openai_product_feed` in `brand.json`'s `feed_format` enum is contested (see #2439): one expert treats it as a violation; another treats it as a canonical feed-schema identifier parallel to `google_merchant_center`. It is allowlisted pending @bokelley's decision.
+
+  Closes #2439.
+
+- 806b7cf: feat(registry): add optional `tracks_silent` to `ComplianceRun` schema
+
+  Adds an optional `tracks_silent: integer` field to `ComplianceRun` in
+  `openapi/registry.yaml`, alongside the existing `tracks_passed`,
+  `tracks_failed`, `tracks_skipped`, and `tracks_partial` fields.
+
+  `tracks_silent` counts tracks where every observation-based invariant ran
+  but received no lifecycle resource events during the run — configured but
+  not exercised. Counting these separately from `tracks_passed` lets
+  dashboards avoid over-crediting silent tracks as real protection.
+
+  The field is **optional** (not in `required:`) for back-compat with runs
+  persisted before SDK 6.4.0 (`adcp-client#1163`), which widened
+  `TrackStatus` with `'silent'` and started emitting `tracks_silent` in
+  `ComplianceSummary`. Without this schema addition, downstream services
+  deserialize pre-existing runs with `tracks_silent: undefined` and cannot
+  render silent rows distinctly.
+
+  Non-breaking: adds an optional field; existing consumers unaffected.
+
+  Closes #3752.
+
+- 2a2e5c4: spec(errors): register `AGENT_SUSPENDED` / `AGENT_BLOCKED` codes + consolidate the 3.0.5 `details.status` placeholder.
+
+  Two new error codes for the per-buyer-agent commercial-status axis (sibling to `ACCOUNT_SUSPENDED` / `CAMPAIGN_SUSPENDED`, scoped to the agent-relationship), both `recovery: terminal`. The code itself is the discriminator — no `error.details.scope` field, no `error.details` payload — mirroring `BILLING_NOT_PERMITTED_FOR_AGENT`'s discriminator-by-code precedent.
+
+  3.0.5 shipped `error-details/agent-permission-denied.json` with a `details.status: ["suspended", "blocked"]` axis as a placeholder while the dedicated codes were being designed. 3.1 consolidates the placeholder: the `status` field is removed from the schema; sellers MUST emit `AGENT_SUSPENDED` / `AGENT_BLOCKED` directly. The schema's `agent-permission-denied.json` now carries only `scope: "agent"` + `reason: "sandbox_only"` for non-status per-agent provisioning gates. `oneOf` exclusivity drops out (single payload axis), `reason` becomes required.
+
+  Migration: sellers that integrated against the 3.0.5 placeholder shape MUST switch to the dedicated codes. The known adopter (JS SDK BuyerAgentRegistry, [adcp-client#1269](https://github.com/adcontextprotocol/adcp-client/issues/1269)) is in Phase 1 placeholder mode, not production — the consolidation is intentional and is the reason 3.1 is the right release for it. The DX-expert "wire-level recovery field ambiguity" gap from #3887 review closes for the suspended/blocked paths — those paths now carry `recovery: terminal` directly at the wire level.
+
+  Same cross-tenant onboarding oracle clamp + channel-coverage rules established in #3887 apply uniformly to the new codes.
+
+  Closes #3871. Builds on #3887.
+
+  Files:
+
+  - `static/schemas/source/enums/error-code.json` — `AGENT_SUSPENDED` / `AGENT_BLOCKED` enum + descriptions + `enumMetadata.recovery: "terminal"`. `PERMISSION_DENIED` description points at the new codes for suspended/blocked.
+  - `static/schemas/source/error-details/agent-permission-denied.json` — `status` field removed, `oneOf` removed, `reason` required.
+  - `docs/building/implementation/error-handling.mdx` — Authorization (RBAC) table adds `AGENT_SUSPENDED` / `AGENT_BLOCKED` rows. Per-Agent Authorization Gate subsection rewritten to cover all three paths (`AGENT_SUSPENDED`, `AGENT_BLOCKED`, `PERMISSION_DENIED + scope:"agent" + reason:"sandbox_only"`) under a single uniform clamp + composition-pattern guidance + 3.0.5 → 3.1 migration note.
+
+- d597efe: spec(compliance): pin endpoint_pattern wildcard grammar + downgrade non-JSON match modes to not_applicable (closes #3845)
+
+  Two implementation-surfaced ambiguities from runner-side adoption of #3816 (the anti-façade + cascade-attribution contract). Both are minor-but-load-bearing pins that affect cross-runner determinism on the same storyboard.
+
+  **1. `endpoint_pattern` wildcard grammar.** `comply-test-controller-request.json` previously described `endpoint_pattern` as a "glob-style pattern" with no normative grammar. The `@adcp/sdk` runner picks the most permissive interpretation (`*` matches `/`-crossing, all other regex metacharacters escaped literally). A different runner could legitimately read "glob-style" and ship POSIX glob semantics where `*` doesn't cross `/` and `?` is single-char-any — same storyboard, different verdict. Pinned: `*` matches zero or more characters of any kind including `/`. No other characters have wildcard semantics — `?` is a literal question mark, `[`/`]` are literal brackets. Implementations MUST anchor the pattern (full-string match). Renamed "glob-style" → "wildcard" in the description so the grammar's intentional narrowness is obvious from the noun.
+
+  **2. Non-JSON `payload_must_contain` match modes downgrade to `not_applicable`.** The earlier comment in `storyboard-schema.yaml` said the runner "falls back to substring matching for `match: present`" against non-JSON payloads (form-urlencoded, multipart, plain text). The `@adcp/sdk` runner implemented this as a terminal-key heuristic (extract `hashed_email` from `users[*].hashed_email`, substring-search the raw payload string). That creates false positives: a payload mentioning `hashed_email` anywhere — URL fragment, comment, unrelated metadata field — would pass the assertion. For an anti-façade contract specifically, false positives are exactly what lets façades pass.
+
+  Per the option-(b) decision in #3845: ALL `payload_must_contain` match modes (`present` / `equals` / `contains_any`) now grade `not_applicable` against non-JSON `content_type`. Storyboards that need a "the upstream call carried this value" signal against non-JSON payloads use `identifier_paths` instead — that surface substring-searches storyboard-supplied VALUES (not path-derived strings), which is encoding-agnostic and doesn't suffer the false-positive surface.
+
+  **Why both belong in spec, not runner docs.** #3816 explicitly framed itself as the load-bearing anti-façade contract that distinguishes a real adapter from a façade. Two compliant runners grading the same storyboard differently against the same agent (because of unspecified wildcard / substring semantics) means adopters can game whichever runner is more permissive. Pinning these is small but the divergence cost is high.
+
+  **Cross-link:** SDK PR `adcontextprotocol/adcp-client#1289` is the runner-side adoption that surfaced both ambiguities; runner needs a follow-up alignment to drop the terminal-key fallback now that the spec downgrades non-JSON matches to `not_applicable`.
+
+- da8b053: spec(errors): split `AUTH_REQUIRED` into `AUTH_MISSING` (correctable) + `AUTH_INVALID` (terminal)
+
+  `AUTH_REQUIRED` conflated two operationally distinct cases: missing credentials (genuinely correctable — agent provides creds and retries) and rejected credentials (terminal — expired/revoked tokens require human rotation, not auto-retry). A buyer agent honoring `correctable` on revoked keys will retry-loop, hammering seller SSO endpoints in a pattern indistinguishable from a brute-force probe.
+
+  **New codes:**
+
+  - `AUTH_MISSING` — `Recovery: correctable`. No credentials were presented; agent re-handshakes and retries.
+  - `AUTH_INVALID` — `Recovery: terminal`. Credentials were presented and rejected (expired / revoked / malformed signature). Requires human-driven credential rotation; auto-retry is counterproductive.
+
+  **Backward compat:** `AUTH_REQUIRED` is retained in the enum as a deprecated alias (recovery: correctable) during the 3.x deprecation window. Sellers MUST migrate to the split codes; agents MUST handle all three. The `error-code-aliases.json` linter registry now maps `AUTH_REQUIRED → AUTH_MISSING` so storyboard references emit warnings.
+
+  **Related:** adcp-client#1135 (TS SDK error-code drift fix that surfaced this spec gap), adcp-client#1147 (typed-error recovery alignment).
+
+  Closes #3730.
+
+- 21fd8f3: spec(accounts): billing-gate conformance storyboard + BrandAuthorizationResolver naming guidance
+
+  Tier-3 follow-up to #3828 / #3831 (BuyerAgentRegistry spec backing). **Validated end-to-end against the training-agent reference implementation in #3851** — running the storyboard against a real agent surfaced three bugs that lint couldn't catch, all corrected before this PR went ready:
+
+  1. `check: error_code` doesn't accept a `path` parameter for per-account error extraction → switched to `check: field_value` with explicit path on both gate phases.
+  2. `expect_error: true` requires transport-level error markers (MCP `isError` / A2A `failed`) — sync_accounts produces transport-level success with per-account errors in the success envelope, not transport-layer failures → removed the flag from both gate phases with explanatory comment.
+  3. Idempotency-key reuse across reject/recover phases produced `IDEMPOTENCY_CONFLICT` (same key + different payload per error-handling.mdx) → recover phase now uses a fresh idempotency_key with a distinct stability tag, and both the narrative and recover-phase docs corrected to reflect that the recover phase is a new request rather than a replay.
+
+  Plus one runner-side gap documented in the test kit: today's storyboard runner does not auto-extract `auth.api_key` from the test kit; callers pass it explicitly via `--auth`. The kit's `auth.api_key` declares the bearer the seller's harness expects to be authenticated under; the CLI carries it onto the wire.
+
+  Storyboard now passes 3/3 strict assertions against the training-agent's per-agent-gate flow (capability_discovery + per_agent_gate_reject + per_agent_gate_recover); capability_gate phase grades `not_applicable` when the seller advertises all three billing values, which is the correct outcome against the training-agent.
+
+  **Conformance.** New universal storyboard `billing-gate-dispatch` under `static/compliance/source/universal/` exercises the two-gate dispatch contract on `sync_accounts.billing` rejection:
+
+  - Capability gate (`BILLING_NOT_SUPPORTED` with `error.details.scope: "capability"` and `error.details.supported_billing` echo). Skipped when the seller supports all three `billing` values.
+  - Per-buyer-agent gate (`BILLING_NOT_PERMITTED_FOR_AGENT` with the clamped `error.details.rejected_billing` + optional `error.details.suggested_billing`). Skipped when the test kit does not declare `commercial_relationship: "passthrough_only"`. Recovery phase chains off the rejection and validates that retrying with the seller's `suggested_billing` produces a successful provisioning.
+
+  The storyboard also asserts the negative-shape security clamp on the per-agent gate: `error.details` MUST NOT carry `permitted_billing` (full subset), `rate_card`, `payment_terms`, `credit_limit`, or `billing_entity` — these are the per-agent commercial-state oracles that `error-details/billing-not-permitted-for-agent.json` (`additionalProperties: false`) closes off.
+
+  Conformance catalogs (`docs/building/conformance.mdx` and `docs/building/compliance-catalog.mdx`) updated; doc-parity lint clean.
+
+  The storyboard documents two follow-ups it does not yet land:
+
+  1. `comply_test_controller` `seed_buyer_agent` extension to toggle the test caller's `commercial_relationship` programmatically — would let any seller exercise both per-agent branches without a manually-curated test kit.
+  2. Test-kit field schema for `commercial_relationship` (currently referenced in `skip_if` expressions; needs a normative test-kit schema entry).
+
+  **SDK naming.** Adds normative guidance to `accounts-and-agents.mdx` Buyer-agent identity section: SDKs surfacing a typed Protocol for the brand-operator authorization check MUST name it after the file consulted — `BrandAuthorizationResolver` (or idiomatic equivalent), NOT `AdagentsResolver`. `adagents.json` is publisher-side and models a different relationship; naming the buyer-side resolver after it confuses surfaces and locks adopters into the wrong mental model. Cross-coordination filed as adcp-client-python#346 ahead of either SDK shipping the Protocol.
+
+- d024eb8: spec(accounts): buyer-agent identity model + billing error-code coverage for sync_accounts
+
+  Adds the spec/doc backing that adcp-client #1269 (BuyerAgentRegistry) needs to land without inventing wire behavior.
+
+  **Error codes (additive, non-breaking).** Registers four codes referenced by `sync_accounts` but missing from the canonical enum, plus one new code for the per-buyer-agent commercial gate:
+
+  - `BILLING_NOT_SUPPORTED` — seller-wide capability gate (`supported_billing` does not include the value), or per-account-relationship gate. Carries `error.details.scope` ∈ `{"capability", "account"}` so callers can dispatch without parsing prose. Default reject for billing-value mismatches.
+  - `BILLING_NOT_PERMITTED_FOR_AGENT` — _new_. Seller-wide capability accepts the value, but the calling buyer agent's commercial relationship does not (e.g., onboarded as passthrough-only — no payments relationship — so `agent` and `advertiser` reject). Distinct from `BILLING_NOT_SUPPORTED` so agents can dispatch on autonomous-retry vs surface-to-human. `error.details` MUST conform to the new `error-details/billing-not-permitted-for-agent.json` schema: `rejected_billing` plus an optional single `suggested_billing`. The shape is deliberately clamped — it MUST NOT carry the agent's full permitted-billing subset, rate cards, payment terms, credit limit, billing entity, or any other per-agent commercial state (those are commercial-state oracles; full-subset disclosure in a single probe is exactly what the clamp prevents).
+  - `PAYMENT_TERMS_NOT_SUPPORTED` — seller declines the requested `payment_terms` value.
+  - `BRAND_REQUIRED` — billable operation attempted without a brand reference.
+
+  All four registered in `enum`, `enumDescriptions`, and `enumMetadata` per the dual-surface requirement (#3738).
+
+  **Uniform-response rule for unauthenticated callers.** Sellers MUST NOT emit `BILLING_NOT_PERMITTED_FOR_AGENT` to unauthenticated, unverified, or weakly-authenticated callers — emitting the per-agent code without an established agent identity is a cross-tenant onboarding oracle (same shape as `*_NOT_FOUND`). Unauthenticated callers receive `BILLING_NOT_SUPPORTED` (the broader code) regardless of which gate would have fired with identity established. Documented in `error-handling.mdx` Billing and Account Setup section.
+
+  **`sync_accounts` task doc** adds the normative line that sellers MAY reject `billing` at the per-buyer-agent commercial gate distinct from the seller-wide capability gate; error rows cross-link to the new error-handling and accounts-and-agents sections. Also fixes a pre-existing doc bug: the error table referenced `PAYMENT_REQUIRED` (never registered in the enum) where the registered code is `ACCOUNT_PAYMENT_REQUIRED` — corrected to use the registered identifier.
+
+  **Buyer-agent identity narrative.** New "Buyer-agent identity" section in `accounts-and-agents.mdx` framing the two-layer model the spec already implies but doesn't name: agent identity (signed-request `agent_url` derivation OR seller's credential-to-agent mapping) and brand-operator authorization (`brand.json/authorized_operators`). Both layers MUST pass; the checks compose. The brand-operator check runs against cached `brand.json` per existing revocation/cache semantics (eventual revocation, 24h TTL), and high-value or first-time-on-brand provisioning SHOULD bypass the cache to close the TOCTOU window. Per-buyer-agent commercial state — onboarding records, payment-relationship status, default account terms — is offline (out of scope) but surfaces on the wire through (a) the new `BILLING_NOT_PERMITTED_FOR_AGENT` runtime gate and (b) defaults sellers MAY apply during `sync_accounts` upsert (per-account values on the request always take precedence). Defines "passthrough-only" inline on first use.
+
+  **`agent_url` derivation.** `security.mdx` "Agent identity" section now names the derivation explicitly: `agent_url` is the `url` field of the `agents[]` entry whose `jwks_uri` resolved the `keyid` at step 7 of the verifier checklist — not a JWK claim, JWS claim, or signed envelope field. The publication coordinate the verifier already used to fetch the JWKS _is_ the canonical identity. Closes a loophole where an SDK could surface a buyer-asserted `agent_url` from the envelope and treat it as cryptographically established. The bearer / API-key / OAuth transport is also clarified: agent identity MUST come from the seller's credential-to-agent mapping; sellers MUST NOT introduce an envelope-side `buyer_agent_url` as an alternate input. Existing buyer-asserted _verifier_ references (`creative.verify_agent.agent_url`, `governance.accepted_verifiers[].agent_url`) are explicitly outside this prohibition — they name agents the seller invokes under a published allowlist, not the signer.
+
+  **Two new `error-details/` schemas** lock the recovery shapes so SDKs and conformance fixtures don't diverge: `billing-not-permitted-for-agent.json` (`additionalProperties: false`, `rejected_billing` + optional `suggested_billing`) and `billing-not-supported.json` (`scope` + optional `supported_billing` echo). The per-agent schema's clamp prevents full-subset commercial-state disclosure; the per-supported schema's `scope` field MUST be omitted on the unauthenticated path so it cannot itself become a per-account-relationship oracle.
+
+  **Tier 3 (conformance fixtures + cross-language naming alignment with Python `BrandAuthorizationResolver`)** tracked as #3828.
+
+- 42f3557: Add `committed_metrics_supported` capability flag to
+  `media-buy-features.json`. Closes the buyer-side detection gap from
+  #3510 where absence of `committed_metrics` was indistinguishable
+  between 'seller didn't snapshot' and 'seller doesn't have snapshot
+  infrastructure.' Closes #3517.
+
+  **Why one flag (not two).** Per the unified metric-accountability
+  design (#3576), `committed_metrics` is a single array carrying both
+  standard and vendor-defined entries. The flag inherits that unification —
+  one flag declares the seller's snapshot capability across the whole
+  contract surface.
+
+  **MUST timing — atomic.** Sellers declaring this flag `true` MUST
+  populate `committed_metrics` on every `create_media_buy` response AND
+  MUST honor append-only mid-flight metric additions via `update_media_buy`.
+  The MUST ships with the flag, not as a future tightening — advisory-only
+  flags leave the audit gap exploitable, defeating the purpose.
+
+  **Placement choice — Option A (extend `media-buy-features.json`).**
+  Matches the existing `property_list_filtering` / `catalog_management`
+  precedent. Buyers can pass it as a `required_features` filter on
+  `get_products` to narrow the catalog to snapshot-supporting sellers —
+  that side effect is the design intent, not a bug.
+
+  **Backwards compatibility.** Optional and additive. Sellers without
+  the flag are unchanged; buyers ignore the flag if they don't filter on
+  snapshot support.
+
+  Closes #3517.
+
+- 59f1c37: Add `package.committed_metrics` and `package.committed_vendor_metrics` —
+  frozen snapshots of the product's `reporting_capabilities.available_metrics`
+  and `vendor_metrics` stamped at `create_media_buy` response time. Closes
+  #3481.
+
+  **The audit gap.** PR #3472 established that the product's
+  `available_metrics` becomes the binding reporting contract carried into
+  the resulting media buy. That holds **only if** the product is immutable
+  AND the seller stores a snapshot at buy creation. Neither is guaranteed:
+
+  - Products mutate (sellers add/remove metrics from `available_metrics`
+    as their reporting infrastructure evolves)
+  - Without a per-package snapshot, `missing_metrics` on
+    `get_media_buy_delivery` is computed against "what the product
+    _currently_ advertises" — a 90-day-old buy is incorrectly judged as
+    "clean" because the seller quietly dropped a metric they originally
+    committed to
+  - An ops team auditing a 90-day-old buy will not trust an implicit
+    contract reference
+
+  This was flagged on PR #3472 by the product expert as the primary
+  sell-side audit gap.
+
+  **Changes.**
+
+  - `core/package.json`: new `committed_metrics: AvailableMetric[]` field
+    and new `committed_vendor_metrics: { vendor, metric_id }[]` field. Both
+    optional in v1; sellers without per-package snapshot infrastructure
+    fall back to the product's live state (absence is conformant). Both
+    MUST NOT change post-creation — `update_media_buy` cannot modify them.
+    Renegotiating the metric contract requires a new buy.
+  - `media-buy/get-media-buy-delivery-response.json`: `missing_metrics`
+    description updated to declare the reconciliation source — when
+    `committed_metrics` is present, that is the contract; when absent,
+    fall back to the product's current `available_metrics`.
+  - `docs/media-buy/task-reference/create_media_buy.mdx`: new "Reporting
+    contract on confirmed packages" subsection documenting the snapshot
+    semantics, immutability, and v1-optional posture.
+  - `docs/media-buy/task-reference/get_media_buy_delivery.mdx`: bullet
+    updated to point at the reconciliation source.
+
+  **Design choices spelled out (resolves the three open questions on #3481).**
+
+  1. **Optional or required?** Optional. Forcing the snapshot at v1 would
+     break existing implementations on first deployment. Optional with a
+     doc note that "buyers SHOULD reconcile against `committed_metrics`
+     when present and fall back to the product's live state when absent"
+     lets sellers adopt incrementally. Expected to become required at the
+     next major.
+
+  2. **What snapshots into `committed_metrics`?** The product's full
+     `reporting_capabilities.available_metrics` at the moment of
+     `create_media_buy`, NOT the intersection with the buyer's
+     `required_metrics` filter. The product committed to reporting all
+     those metrics; reducing to the intersection would silently drop
+     reporting on metrics the buyer didn't explicitly list but the seller
+     still has. `requested_metrics` (on `reporting_webhook`) remains the
+     buyer's payload-optimization filter — a separate concept.
+
+  3. **Mutation policy?** Frozen at creation, MUST NOT change post-creation.
+     `update_media_buy` cannot modify `committed_metrics` or
+     `committed_vendor_metrics`. If the buyer/seller need to renegotiate,
+     that's a new buy. This is the cleanest contract; mutability with
+     audit trail can be added later if real demand emerges.
+
+  **Backwards compatibility.** Optional and additive. Sellers without
+  snapshot infrastructure fall back to the implicit contract (product's
+  current state) — this matches the v1 behavior of #3472. Buyers can
+  incrementally upgrade to consume `committed_metrics` when present.
+
+  Closes #3481.
+
+- 15cbd99: Add `completion_source` qualifier key to disambiguate seller-attested vs vendor-attested `completion_rate`. Closes #3861 with Option C from the issue.
+
+  **The hybrid problem.** `completion_rate` is dual-natured: the seller witnesses completion via player events (the seller's player fired the completion beacon), and third-party measurement vendors can independently attest to completion via SDK callbacks, panel methodology, or server-side beacon validation. The two paths can yield materially different rates — particularly in SSAI environments where the player's view of completion may differ from a vendor's. Same `metric_id`, two semantics — exactly the case the [taxonomy doc](https://docs.adcontextprotocol.org/docs/measurement/taxonomy)'s working rule of thumb addresses ("if two layers seem to claim the same field, the field is probably two fields wearing one name — split it").
+
+  **The qualifier slot is the right home.** Instead of splitting the metric_id (`seller_completion_rate` vs `verified_completion_rate`), surface the dual nature at the qualifier layer that #3576 already established for viewability. Viewability is now joined by completion_rate as a Tier 1 graduated metric using the qualifier slot — proves the pattern is generalizable, not viewability-specific.
+
+  **Schemas added.**
+
+  - `enums/completion-source.json`: closed enum `["seller_attested", "vendor_attested"]` with descriptions.
+
+  **Schemas updated.**
+
+  - `core/package.json` `committed_metrics.qualifier`: adds `completion_source` alongside `viewability_standard`. MUST be set when `metric_id` is `completion_rate` and the seller commits to a specific source.
+  - `media-buy/package-request.json` `committed_metrics.qualifier`: same shape on the buyer-side request surface.
+  - `media-buy/get-media-buy-delivery-response.json` `aggregated_totals.metric_aggregates.qualifier`: adds `completion_source` for partitioned delivery rollups by source.
+  - `media-buy/get-media-buy-delivery-response.json` `by_package[].missing_metrics.qualifier`: adds `completion_source` for accountability — a buyer expecting vendor-attested completion flags a seller-attested-only delivery report as missing the vendor commitment.
+
+  **Vendor identity** is anchored on the matching `performance_standard.vendor` BrandRef in the buy contract, not duplicated on the metric row. Same pattern as MRC viewability anchored on `performance_standard.vendor` for the DV/IAS/etc. case.
+
+  **Reconciliation.** The atomic-unit join `(scope, metric_id, qualifier)` from #3576 + #3848 (just-merged `metric_aggregates`) extends naturally — completion_rate rows now carry a `completion_source` qualifier, joined like viewability_standard rows. No reconciliation logic changes; new keys plug into the existing slot.
+
+  **Doc updates.**
+
+  - `docs/media-buy/task-reference/create_media_buy.mdx` — `committed_metrics` reporting contract section now lists both qualifier keys (viewability_standard and completion_source) with their conditional-required semantics.
+  - `docs/media-buy/task-reference/get_media_buy_delivery.mdx` — qualifier vocabulary section names both keys; missing_metrics description shows the completion_source flagging example.
+
+  **Backwards compatibility.** Additive. Existing `committed_metrics` / `missing_metrics` / `metric_aggregates` consumers without qualifier-aware reconciliation continue to work; the closed-vocabulary nature of qualifier means new keys appear only in subsequent minors with explicit migration paths.
+
+  Closes #3861.
+
+- c6fb0dd: spec(errors): add `CONFIGURATION_ERROR` to canonical error catalog
+
+  Adds a standard error code for **adopter-side server misconfiguration** — a deployment that the seller has stood up incorrectly, that the buyer cannot fix, that is not transient, and that is not an opaque crash. The canonical catalog previously had no code that fit this slot: `INVALID_REQUEST` is buyer-fixable, `SERVICE_UNAVAILABLE` is transient, `UNSUPPORTED_FEATURE` is a capability mismatch, `ACCOUNT_SETUP_REQUIRED` is buyer-side onboarding, and `GOVERNANCE_UNAVAILABLE` is scoped to a registered governance agent. Concrete failure modes the new code fits: an account is declared with `mode: 'mock'` but no `mock_upstream_url` is populated; a platform is declared with `mode: 'live'` or `mode: 'sandbox'` but no `upstream_url` is declared; a required environment variable is unset on the seller process. Recovery is `terminal` — the buyer MUST surface to the seller's operator and MUST NOT auto-retry, since retries cannot resolve a misconfigured deployment until the operator intervenes.
+
+  Wire shape is unchanged — the code itself is the discriminator, no `error-details/configuration-error.json` is registered (mirroring the minimal-disclosure precedent of `AGENT_SUSPENDED` / `AGENT_BLOCKED`); `error.message` carries the operator-readable diagnostic. Sellers SHOULD calibrate that message to a level useful to a seller-side operator without leaking deployment internals to the buyer. The new code is additive — existing catalog entries are unchanged, and SDKs that fall back to the `recovery` classification on unknown codes will already treat unknown sightings as terminal per the forward-compatibility rule in `error-handling.mdx`.
+
+  Closes #3995.
+
+- de60c64: spec(auth): require buyer-principal credentials on transport channel; add `CREDENTIAL_IN_ARGS` error code
+
+  The AdCP spec was previously silent on credential placement. Buyer-principal credentials arrive over the transport's authentication channel — Bearer per RFC 6750 §2, RFC 9421 signature headers, MCP/A2A authentication framing per RFC 9728 §3, or mTLS — but nothing in the spec said credentials MUST arrive there and MUST NOT arrive embedded in the task payload. In practice the gap produced a recurring bug class: storefront-shaped adopters independently rediscovered top-level `<platform>_access_token`, then nested `request.context.<platform>_access_token`, then `request.ext.<platform>_access_token` — three rounds of expert review on a single PR each surfacing a different smuggling vector. Without spec-level clarity, every adopter reaches the same conclusion independently and ships its own ad-hoc allowlist.
+
+  This release adds a normative **Credential placement** section to `authentication.mdx` after the existing tenant-resolution paragraph: buyer-principal credentials MUST arrive on the transport's authentication channel and MUST NOT be placed in the task payload — top-level, in `context`, in `ext`, or any other nested location. The rule is transport-agnostic; it applies under every supported authentication mechanism. Two carve-outs are explicit: `push_notification_config.authentication.credentials` (the legacy seller-to-buyer webhook authentication, orthogonal to the buyer principal) and onboarding-time secrets exchanged out-of-band. Relay topologies (#2324) authenticate under the relay's own principal — pass-through preserves the brand agent's RFC 9421 signature, re-signing carries brand-agent identity in the request body as identity context — neither model permits forwarding the brand's transport credential as a relay-side payload field.
+
+  A new error code, `CREDENTIAL_IN_ARGS`, joins `error-code.json`. Sellers SHOULD reject credential-in-args under AdCP 3.1; the requirement upgrades to MUST 90 days after the 3.1 publication date. The code's recovery classification is `terminal` — auto-retry against this code re-logs the credential on each attempt, exactly the prompt-injection exfiltration surface the rule closes (`security-model.mdx#threats-specific-to-agentic-advertising`). `error.field` identifies the path at which the credential was detected (e.g., `request.context.access_token`) and MUST NOT echo the credential value or any prefix of it; sellers MUST drop the smuggled credential from logs, audit rows, and observability spans before persisting the rejection. `CREDENTIAL_IN_ARGS` is distinct from `AUTH_REQUIRED` (no credentials presented or transport-channel credentials rejected) and `PERMISSION_DENIED` (authenticated caller not authorized).
+
+  The new code is additive — existing catalog entries are unchanged, and SDKs that fall back to the `recovery` classification on unknown codes already treat unknown sightings as terminal per the forward-compatibility rule in `error-handling.mdx`. The 90-day SHOULD-to-MUST window gives implementations time to land detection without leaving credentials sitting in LLM-visible payloads during the migration.
+
+  Closes #4046.
+
+- 68b86a5: Restructure `product.delivery_measurement.provider` as a `vendors: BrandRef[]` array, deprecating the legacy free-form string. Closes the BrandRef-migration half of #3860; the merger-with-`performance_standards` question is deferred to a follow-up RFC since it requires more design (`delivery_measurement` describes the _overall_ measurement story while `performance_standards` carries _committed_ metrics with thresholds — they're different concerns).
+
+  **The BrandRef migration.** Before this minor, `delivery_measurement.provider` was a string like `"Google Ad Manager with IAS viewability"` — buyer agents had to string-parse to find the verification vendor. The string also conflated two jobs: vendor identity AND methodology description. With this minor:
+
+  - New `vendors: BrandRef[]` field — structured measurement-vendor identity, anchored on `brand.json` `agents[type='measurement']`. Array because a single product often has multiple vendors playing different roles (ad server + viewability vendor; retail-media seller + third-party retail measurement). Each entry's measurement-agent capabilities catalog is queryable via `get_adcp_capabilities.measurement.metrics[]`.
+  - Legacy `provider: string` — marked deprecated. Dropped from the schema's `required` array (was previously the lone required field on `delivery_measurement`); retained for one-minor backwards compatibility. When both fields present, consumers MUST use `vendors` for identity and treat `provider` as informational text.
+  - `notes: string` — clarified as free-form methodology prose only, not vendor identification.
+
+  **Distinct from `performance_standards.vendor`.** `delivery_measurement.vendors` carries vendor identity for the overall measurement story (including non-committed-but-reported metrics); `performance_standards[].vendor` carries vendor identity for _committed_ metrics with thresholds. The two fields cover different scopes — the merger question raised in #3860 is deferred.
+
+  **Migration.**
+
+  ```json
+  // before
+  "delivery_measurement": {
+    "provider": "Google Ad Manager with IAS viewability",
+    "notes": "MRC-accredited viewability. 50% in-view for 1s display / 2s video."
+  }
+
+  // after
+  "delivery_measurement": {
+    "vendors": [
+      { "domain": "googleadmanager.com" },
+      { "domain": "integralads.com" }
+    ],
+    "notes": "MRC-accredited viewability. 50% in-view for 1s display / 2s video."
+  }
+  ```
+
+  **Backwards compatibility.** Additive (new field, deprecated field retained, required dropped). Existing implementations populating `provider` continue to work for one minor; removed at the next major.
+
+  **Doc updates.** `media-products.mdx` field description reflects the structured shape.
+
+  Closes #3860 (BrandRef migration). The merger-with-`performance_standards` question stays open as a follow-up.
+
+- 9ce754e: Close two reporting gaps on `core/delivery-metrics.json`: a duration metric that had no reporting-side counterpart, and ambiguous reach/frequency measurement windows. Attention metrics (#4579) are intentionally **not** added as flat scalars — see below.
+
+  **`viewability.viewed_seconds` (#4579, partial).** Extend the existing `viewability` block to include `viewed_seconds` — average in-view duration per measurable impression. Buyers can already set `viewed_seconds` as an optimization goal in `optimization-goal.json`; this gives them a place to receive the reported value back. Nested into `viewability` rather than added as a top-level scalar because the viewability `standard` governs the in-view threshold for both `viewable_rate` and `viewed_seconds`, and they share the same `measurable_impressions` denominator. The vendor identity is already carried on the parent block.
+
+  **Attention metrics (#4579, remainder).** `attention_seconds` and `attention_score` are intentionally **not** added as graduated delivery-metrics fields. Per `docs/measurement/taxonomy.mdx`, vendor-specific metrics with no industry-graduated standard flow through `vendor_metric_values` — every attention vendor (DoubleVerify, IAS, Adelaide, TVision, Lumen, …) defines them differently with no MRC-or-equivalent accreditation. The reporting path is `vendor_metric_values[]` with `metric_id: "attention_seconds"` or `"attention_score"` and the vendor identified on the row. The `optimization-goal.json` metric enum description is updated to point reporters at this path so the optimization-side and reporting-side stay aligned without schema-graduating these vendor-specific metrics.
+
+  **`reach_window` for reach/frequency disambiguation (#4580).** Add `reach_window` to declare the measurement window for reported `reach` and `frequency`. Before this minor, a buyer summing `reach` across daily delivery rows could silently double-count audiences — a seller could legitimately report daily uniques, cumulative-to-date uniques, or a custom window, with no way for the buyer to tell. With this minor:
+
+  - `reach_window: { kind: "cumulative" | "period" | "rolling", period?: Duration }`. `cumulative` = uniques since campaign start (do not sum across rows; each later row supersedes). `period` = uniques within a single non-overlapping reporting period — e.g., a daily snapshot. `rolling` = uniques within a trailing window — e.g., trailing-7-day reach reported by Nielsen, iSpot, GAM, DV360. The `period: Duration` field is required when `kind` is `period` or `rolling` (enforced via `if/then` so a `kind: "period"` row without a `period` field is rejected at validation).
+  - `reach` and `frequency` descriptions updated to reference `reach_window`. When `reach_window` is omitted, the window is unspecified — buyers MUST NOT sum reach across rows or compare/average frequency across rows.
+  - Sellers SHOULD populate `reach_window` whenever `reach` is present. Not made hard-required for backwards compatibility, but the description language is prescriptive.
+
+  **Backwards compatibility.** Additive. `viewability.viewed_seconds` and `reach_window` are both optional. Existing sellers continue to validate without changes; existing buyers ignoring the new fields keep working. Buyers SHOULD upgrade their reach summation logic to gate on `reach_window` semantics.
+
+  **Doc updates.** Metrics tables in `docs/media-buy/task-reference/get_media_buy_delivery.mdx` and `docs/creative/task-reference/get_creative_delivery.mdx` reflect the changes.
+
+  Closes #4580. Addresses #4579 partially (viewed_seconds added; attention metrics routed via vendor_metric_values).
+
+- 3a33e82: spec(specialisms): deprecate sales-proposal-mode (refs #3823 item 4, #3844)
+
+  Proposal mode is how guaranteed deals get sold in practice — RFP → proposal → review → finalize → IO signing → live. Auction-based sales don't have proposals; they're bid-by-bid. Today `sales-proposal-mode` (proposals + briefs) and `sales-guaranteed` (IO + guaranteed) are halves of the same flow that force sellers to declare both or pick the wrong one.
+
+  Following the established `signed-requests` precedent (deprecated in 3.1, retained until 4.0):
+
+  - Adds `sales-proposal-mode` to `x-deprecated-enum-values` in `static/schemas/source/enums/specialism.json`
+  - Updates `enumDescriptions[sales-proposal-mode]` with the deprecation note + migration path
+  - Adds a deprecation banner to the storyboard at `static/compliance/source/specialisms/sales-proposal-mode/index.yaml`
+  - Updates `sales-guaranteed`'s narrative to explain how proposal flows relate to guaranteed selling and why proposal_finalize is not yet folded into its `requires_scenarios`
+
+  The clean folding of `proposal_finalize` into `sales-guaranteed.requires_scenarios` (so both flavors of guaranteed selling grade against the proposal lifecycle) needs a wire-level capability flag the storyboard runner can use to skip the scenario as `not_applicable` for direct-buy guaranteed sellers (auction PG, retail SKU; no RFP). The runner gates only on `requires_capability` predicates against `get_adcp_capabilities`, not on scenario-level metadata. Tracked as a follow-up in #3844 (`add supports_proposals capability flag`).
+
+  **Migration through 3.x**: sellers that do proposals continue to declare BOTH `sales-guaranteed` AND `sales-proposal-mode` so the proposal flow grades under the proposal-mode specialism's existing storyboard bundle. Pure-direct-buy guaranteed sellers (auction PG, retail SKU) declare only `sales-guaranteed`. The wire shape is unchanged — both enum values remain valid through 3.x.
+
+  **At 4.0**: with the `supports_proposals` capability flag in place (#3844), `proposal_finalize` joins `sales-guaranteed.requires_scenarios` with capability-gated skip semantics, the `sales-proposal-mode` enum value is removed, and the storyboard bundle is retired.
+
+- 971ffe4: `brand.json` gains a fifth variant and distributed publishing model. Additive — existing publishers unchanged.
+
+  **New variant — Brand Canonical Document.** A self-published per-brand document carrying the brand's identity attributes plus optional `house_domain` (string, the domain of the brand's parent house). Standalone brands (no parent house — Patagonia, Liquid Death) omit `house_domain`. Excludes top-level house-only fields (`house`, `brands`, `brand_refs`, `authorized_operators`) and redirect-variant fields (`authoritative_location`, `region`, `note`, `redirect_reason`, `redirect_effective_at`) to disambiguate from the other four variants.
+
+  **House Portfolio additions.** Gains `brand_refs[]` — portfolio entries for brands whose canonical documents live elsewhere (child-owned data). Each entry has shape `{ domain, brand_id, managed_by?, effective_at? }`. The entry shape is defined as `#/definitions/portfolio_entry` (the name is distinct from `core/brand-ref.json`, which is the buyer-side schema for identifying brands in media-buy plans). `managed_by` (optional) is house-declared and explicitly non-trust-bearing — it's a directory field for aggregation across houses. `effective_at` (optional) is the publisher-declared timestamp consumers use to age mutual-assertion edges. Required widened from `["house", "brands"]` to `["house"]` with `anyOf` requiring at least one of `brands[]` or `brand_refs[]`.
+
+  **Trust model.** A child Brand Canonical Document declares `house_domain: "<house>"`; the house's `brand_refs[]` must reciprocate for mutual-assertion trust. Trust resolves at two layers: brand identity (logos/colors/tone/tagline — authoritative on the leaf's TLS alone) and brand relationships (governance, billable inclusion — gated on mutual assertion). A leaf-only edge keeps identity trust and surfaces a self-healing notification SHOULD to the house's `contact.email`. Standalone (no `house_domain`) trumps any third-party portfolio claim. Compliance fields resolve strictest-of (union); `policy_categories` and brand-level `disclaimers[]` enumerated alongside `data_subject_contestation` and `compliance_policies`.
+
+  **Typed brand-level trademarks.** New `#/definitions/trademark` extracts the inline house-portfolio shape (`{registry, number, mark}`) as a named definition with optional `status`, `license_type`, `licensor_domain` (when `license_type=licensed_in`), `countries`, and `nice_classes` (Nice Classification for cross-industry disambiguation — Delta-airline vs Delta-faucet). The existing `brand` definition now accepts typed `trademarks: Trademark[]`, enabling both inline `brands[]` entries and self-publishing Brand Canonical Documents to carry their brand-specific marks. House-level `trademarks[]` remains for corporate-level marks; resolution is union.
+
+  **Conformance invariants** (validator + lint, not JSON Schema expressible):
+
+  - `brand_id` MUST NOT appear in both `brands[]` and `brand_refs[]`; `brand_id` and `domain` MUST each be unique within `brand_refs[]`.
+  - `house_domain` MUST NOT appear inside `brands[]` entries.
+  - Mutual-assertion verification MUST follow House Redirects on the house side before comparing membership.
+  - `managed_by` is a directory field — consumers MUST NOT use it for trust or authorization. Aggregation by `managed_by` is the intended use.
+  - Standalone trumps third-party claim.
+  - Compliance strictest-of for `data_subject_contestation`, `compliance_policies`, `policy_categories`, audience exclusions, regulated-category flags, and brand-level `disclaimers[]`.
+  - Edge aging via `brand_refs[].effective_at` (or consumer's first observation); AAO's reference crawler ages at 180 days.
+  - Self-healing: leaf-only edges SHOULD trigger consumer-side notification to the house's `contact.email`, rate-limited per `{leaf, house}` pair.
+
+  **Publisher migration.** Free-text values for the existing inline `trademarks[].status` or `trademarks[].countries` properties now must conform to the typed enum (`active|pending|abandoned|cancelled|expired`) and ISO 3166-1 alpha-2 respectively. Publishers using non-conforming values will surface validation errors and need to update; the field shape was previously open via `additionalProperties: true` so this is the only behaviour change visible to existing data.
+
+  `brand-json.mdx` is the normative spec — Motivation, the five variants, the trust model with self-healing notification, Adopting `brand_refs[]`, Out-of-scope cases (JVs, PE-opacity, jurisdictional governance), the resolution algorithm, Trademarks, Conformance, and prior art (ads.txt / app-ads.txt / sellers.json, WebFinger / host-meta) all live there.
+
+- 013ff96: spec(envelope): add `adcp_error` to `protocol-envelope.json` + envelope-aware lint resolution
+
+  The `protocol-envelope.json` schema already declared `replayed`, `status`, `task_id`, `context_id`, `governance_context`, etc. — and explicitly states (line 5): "Task response schemas should NOT include these fields - they are protocol-level concerns." Storyboards correctly assert on envelope-level fields (`path: "replayed"`, `path: "adcp_error"`), but the validations-path lint walked only the per-task `response_schema_ref` and never the envelope, so those assertions were stuck behind allowlist entries.
+
+  Two changes here:
+
+  1. **Schema:** add `adcp_error: $ref core/error.json` to `protocol-envelope.json`, mirroring the field's normative description in `error-handling.mdx#envelope-vs-payload-errors-the-two-layer-model`. The envelope already had `replayed` for the parallel transport-level idempotency-replay indicator; `adcp_error` is the corresponding transport-level error signal that fatal task failures populate alongside the payload's `errors[]`. The envelope schema previously omitted it — a documentation/schema drift this closes.
+
+  2. **Lint:** `lint-storyboard-validations-paths.cjs` now falls back to `protocol-envelope.json` when a path's first segment isn't found in the response schema. Replaces the storyboard-by-storyboard allowlist for envelope-level paths with structural resolution. Both `replayed` (3 entries) and `adcp_error` (1 entry) now resolve cleanly; allowlist drops to zero.
+
+  ### What this PR is NOT doing
+
+  The protocol-expert review pushed back on the original direction (adding `replayed` to `create-media-buy-response.json` for "consistency" with 8 mutating-task payload schemas that already define it). Those 8 schemas are themselves violating the envelope contract — they redundantly declare envelope fields at the payload level, contradicting `protocol-envelope.json:5`. Removing `replayed` from those 8 schemas is a separate spec cleanup PR (deprecation-window question for any SDK currently reading off the payload).
+
+  ### Test plan
+
+  - [x] `npm run test:schemas` (clean — `adcp_error` field validates as a valid `$ref`)
+  - [x] `npm run test:storyboard-validations-paths` (13 tests pass; 3 new cases lock in envelope-aware resolution and the "first segment must match an envelope property for fallback to fire" rule)
+  - [x] `npm run test:examples`
+  - [x] Lint runs clean across all 82 storyboard files with an empty allowlist
+
+- bd3a18c: spec(error): standardize VALIDATION_ERROR `issues[]` as a normative field on `core/error.json`
+
+  Closes #3059. Adds an optional top-level `issues` array to the standard error envelope, normalizing what `@adcp/client` (and prospectively `adcp-go` / `adcp-client-python` / hand-rolled sellers) already need for multi-field validation rejections.
+
+  **Why minor**: new optional field on a published schema (`core/error.json`). Existing senders/receivers stay conformant — the field is additive. Receivers that ignore unknown fields keep working; receivers that look for it gain a richer pointer map without parsing `message` text.
+
+  **Shape**: each entry is `{ pointer (RFC 6901), message, keyword, schemaPath? }`. `schemaPath` MAY be omitted in production to avoid fingerprinting `oneOf` branch selection on adversarial payloads.
+
+  **Backward compatibility with `field` (singular)**: when both are present, sellers SHOULD set `field` to `issues[0].pointer`. Pre-3.1 consumers reading only `field` get the first failure; 3.1+ consumers prefer the top-level `issues`.
+
+  **`details.issues` mirror**: sellers MAY mirror `issues[]` into `details.issues` for backward compat with consumers reading from `details`. New consumers should prefer top-level.
+
+  Updates:
+
+  - `static/schemas/source/core/error.json` — adds `issues` property with item shape
+  - `docs/building/implementation/error-handling.mdx` — adds `issues` to the error-envelope field table; clarifies `field`/`issues` interaction
+
+- 6da3000: spec(error): canonicalize `schema_id` + `discriminator` on `core/error.json#issues[]`; unify the validator-internals production-emit stance with carve-outs
+
+  Closes #3867. Adds two optional fields to every `issues[]` item on the standard error envelope and harmonizes production-emit guidance across the three validator-internals fields (`schemaPath`, `schema_id`, `discriminator`) — including normative carve-outs for cases where the public-spec replay rationale doesn't apply.
+
+  **Why minor**: pure additive optional fields on a published schema. Existing senders/receivers stay conformant — both fields ride the wire today through `additionalProperties: true` via `@adcp/sdk`'s TypeScript client (adcp-client#1307), which is what motivated canonicalization. Cross-SDK consumers (Python, Go) couldn't rely on the field names without a spec entry.
+
+  **`schema_id`** — the `$id` of the rejecting (sub-)schema. For tools served from the flat tree (modular, with `$ref`s preserved), this lands on the deepest published sub-schema (e.g. `/schemas/3.1.0/core/activation-key.json`) so the adopter can navigate directly to the failing variant. For tools served from the bundled tree, `$id` preservation during bundling (companion change in `scripts/build-schemas.cjs`, also closing #3868) lets `schema_id` reach the same deep sub-schema; consumers reading bundles produced before that fix see the response-root `$id` instead, which still names a valid published schema. Snake_case to match the rest of the error envelope (`retry_after`, etc.); the older `schemaPath` (camelCase) is retained for 3.0.x backward compatibility and renamed to `schema_path` in a future major.
+
+  **`discriminator`** — array of `{property_name, value}` pairs identifying the const-discriminated variant the validator selected from values present in the payload. The inner field is named `property_name` (not `field`) to avoid collision with the top-level `error.field` (JSONPath-lite pointer to the offending payload location), and to align directly with OpenAPI 3.x `discriminator.propertyName`. Compound discriminators (e.g. `audience-selector`'s `(type, value_type)`) produce multiple entries; entry order MUST follow declaration order in the rejecting schema's `properties` block.
+
+  The discriminator semantics are tightened to avoid leaking validator implementation details:
+
+  - Sellers MUST populate only when the rejecting schema is a const-discriminated `oneOf` / `anyOf` AND the discriminator property is present in the payload — emission on partial-match inference would fingerprint the seller's validator (Ajv vs Python `jsonschema` vs `gojsonschema` diverge on tie-breaking).
+  - Sellers MUST omit `discriminator` when zero variants survive validation; omission is the agent's signal that the validator could not localize a target variant.
+  - The wire field reports the value the caller sent — not a validator inference — so it is deterministic across implementations.
+
+  **Validator-internals production-emit stance.** The earlier prose on `schemaPath` (`SHOULD NOT emit on production-facing endpoints — leaks which oneOf branch the validator selected, a probe oracle for adversarial callers`) is incompatible with shipping `discriminator` and `schema_id`, both of which expose the same "validator's chosen variant" surface. The resolution: the public-spec rationale wins **with explicit carve-outs**, replacing the blanket SHOULD-NOT.
+
+  The base rationale: schemas are published at adcontextprotocol.org and bundled with every SDK, so when the rejecting element is in the public spec, an adversary can replay the same validator locally against the same payload and derive branch selection from the payload alone — the wire field carries no information the adversary can't compute.
+
+  The carve-outs (normatively documented in `error-handling.mdx`):
+
+  - **Private extensions.** Sellers running schemas with custom `oneOf` branches, server-only sub-schemas, or enum subsets layered via `additionalProperties: true` MUST NOT emit `schema_id`, `schemaPath`, or `discriminator` when the rejecting element is not in the published spec. Replay-locally is structurally inapplicable.
+  - **Version skew.** Sellers validating against a pre-release or post-release schema MUST NOT emit a `schema_id` whose `$id` is not in the published bundle for the version named in `get_adcp_capabilities`.
+  - **Custom keywords.** `keyword` MUST be drawn from the JSON Schema Draft 7 / 2020-12 vocabulary; validator-specific custom keywords MUST NOT be emitted on the wire.
+  - **Probe terseness.** Sellers MAY scope all three fields to dev/sandbox responses on rate-limited production endpoints to keep envelopes terse, even when the carve-outs above don't apply. Field omission is always conformant.
+
+  Updates:
+
+  - `static/schemas/source/core/error.json` — adds `schema_id` (string) and `discriminator` (array of `{property_name, value}`) properties under `issues.items.properties`; rewrites the `schemaPath` description to drop the SHOULD-NOT framing and point at the unified production-emit stance.
+  - `docs/building/implementation/error-handling.mdx` — adds a `Validator-internals fields on issues` subsection covering field semantics, `schema_id` resolution path (HTTPS canonical / SDK-bundled / bundled-tree caveat / validator strict-mode requirement), discriminator semantics, and the four carve-outs.
+
+  **Open question carried in the PR description, not blocked on this changeset**: should `discriminator` be an object map (`{type: "audience", value_type: "ids"}`) instead of an array of pairs? The array shape matches what `@adcp/sdk` already emits and what #3867 proposes; the object map is more ergonomic for compound-discriminator consumers (`if (d.type === "audience")` vs `.find(d => d.property_name === "type")`). Resolved as array for v3.1; revisit before v4.
+
+- 0276746: Add optional `filter_diagnostics` block to `get_products` response —
+  non-fatal observability for the filter-not-fail empty-result UX gap.
+  Closes #3482.
+
+  **The gap.** Every `required_*` filter in `product-filters.json` is
+  silent-exclude semantics (the established AdCP convention; matches
+  OpenRTB / SSP capability discovery patterns). When the result list is
+  empty or unexpectedly small, the buyer can't distinguish:
+
+  - "No inventory matches the brief"
+  - "`required_metrics` excluded everything"
+  - "`required_geo_targeting` excluded everything"
+  - "`budget_range` had no overlap with available products"
+
+  Today the buyer must blindly relax filters one at a time to discover
+  which one was unsatisfiable. Both pre-build expert reviewers (protocol
+  and product) independently flagged this as the buyer-side observability
+  gap on PR #3472 (`required_metrics`).
+
+  **Shape.** Optional, additive, observability — not error reporting:
+
+  ```json
+  {
+    "products": [],
+    "filter_diagnostics": {
+      "total_candidates": 47,
+      "excluded_by": {
+        "required_metrics": { "count": 31, "values": ["completed_views"] },
+        "required_geo_targeting": { "count": 9 },
+        "budget_range": { "count": 7 }
+      }
+    }
+  }
+  ```
+
+  - `total_candidates`: integer baseline before filters applied. May be
+    sampled or capped at large catalogs.
+  - `excluded_by`: keyed by filter property name as it appears in the
+    request's `filters` object. Each value carries `count` (required),
+    optional `values` (the specific filter values that contributed to
+    exclusions), and optional `notes` (human-readable narrative).
+
+  **Counts only — never product names.** Listing excluded products would
+  leak competitive intelligence about adjacent campaigns or seller
+  inventory. Counts plus `values` (the filter inputs that did the
+  excluding, not the products that got excluded) is enough for triage
+  without that leakage.
+
+  **Counting semantics intentionally loose.** Sellers vary on whether to
+  count products excluded by ANY filter or ONLY by this filter. The spec
+  documents the field as approximate — buyers SHOULD treat counts as
+  triage signal, not exact accounting. Tightening this would force every
+  seller to implement the same ordering of filter evaluations, which is
+  an internal-architecture imposition AdCP shouldn't make.
+
+  **Wired in.**
+
+  - `media-buy/get-products-response.json`: new optional
+    `filter_diagnostics` object with the shape above. `additionalProperties:
+true` on each per-filter detail object so filter-specific extensions
+    (e.g., per-metric breakdown) can land later without spec churn.
+  - `docs/media-buy/task-reference/get_products.mdx`: new Response Metadata
+    row + dedicated `filter_diagnostics` section with field table and
+    example response.
+
+  **Backwards compatibility.** Optional and additive. Sellers that don't
+  populate the field, and buyers that don't consume it, see no change.
+
+  **Sell-side adoption.** Zero cost for sellers who don't populate it.
+  Sellers that already track per-filter exclusion counts internally
+  surface them with a single new field on their response builder. Sellers
+  without that instrumentation can adopt incrementally — the field's
+  absence is conformant.
+
+  Closes #3482.
+
+- 377ef99: Add optional `currency` and `total_budget` fields to `CreateMediaBuySuccess` and `UpdateMediaBuySuccess` response schemas to match the entity shape already required by `get_media_buys`. Sellers using a shared mapper across create/list will now have these fields declared in the create and update schemas, eliminating silent Zod validation failures on `get_media_buys` poll steps.
+- 1154e9d: feat(schema): add `Submitted` arm to per-tool response `oneOf` for `update_media_buy`, `build_creative`, and `sync_catalogs` (#3392)
+
+  AdCP 3.0 shipped `*-async-response-submitted.json` schemas for 6 HITL tools but only 2 of 6 per-tool `xxx-response.json` schemas included the `Submitted` arm in their top-level `oneOf`. This left SDK codegen unable to generate typed `*Task` HITL methods for the 4 missing tools.
+
+  This changeset fixes 3 of the 4 gaps (the `get_products` case is flagged for human review — see #3392):
+
+  - `update-media-buy-response.json` — adds `UpdateMediaBuySubmitted` arm (`status: "submitted"` + `task_id`); updates `UpdateMediaBuyError.not` to exclude the submitted state
+  - `build-creative-response.json` — adds `BuildCreativeSubmitted` arm; updates `BuildCreativeError.not` to exclude the submitted state
+  - `sync-catalogs-response.json` — adds `SyncCatalogsSubmitted` arm; updates `SyncCatalogsError.not` to exclude the submitted state
+
+  Non-breaking: existing `Success | Error` consumers are unaffected. Buyers gain a new permitted response shape and SDK codegen can produce typed HITL methods for these three tools.
+
+  Note: the fix uses the same inline arm pattern as `create-media-buy-response.json` and `sync-creatives-response.json` — not `$ref` to the `*-async-response-submitted.json` schemas (those are task-completion artifact payloads for the webhook path, not the initial-response discriminated arm).
+
+  Closes partial scope of #3392.
+
+- 7b2de61: Single governance agent per account — reconcile 3.x governance schemas with a coherent semantic model (closes #3010).
+
+  **The inconsistency.** 3.x registration (`sync_governance`) allowed up to 10 governance agents per account with per-agent `categories`, and the campaign-governance spec documented fan-out-and-unanimous-approval. But the protocol envelope and `check_governance` carried a single `governance_context` string, and the four-value `scope` enum on brand.json (`spend_authority | delivery_monitor | brand_safety | regulatory_compliance`) didn't carve the governance responsibility at its joints — those aren't independent specialisms held by different authorities, they're phases and facets of one evaluation over one plan.
+
+  **Decision.** Commit to single-agent: an account binds to one governance agent that owns the full lifecycle. Multi-agent registration was aspirational and produced schema inconsistencies without a coherent semantic story. A plan is unitary (budget, policies, restricted attributes all live on the plan); `check_governance` already separates authorization / fidelity / drift on the `phase` axis (`purchase` / `modification` / `delivery`); internal specialist review (legal, brand safety, category) belongs inside the configured agent, not at the registration layer.
+
+  **Changes.**
+
+  - `account/sync-governance-request`: `governance_agents` constrained to `maxItems: 1`. `categories` field removed. Description makes the one-agent-per-account invariant explicit and explains why (phases, not specialisms; plan is unitary; specialist review composes inside the agent).
+  - `core/protocol-envelope`: `governance_context` stays a singular string. Description updated to state the single-agent invariant and why phased lifecycle (not split authority) means one token covers the full governed action.
+  - `brand.json`: remove the governance-agent `scope` enum (`spend_authority | delivery_monitor | brand_safety | regulatory_compliance`) — no longer meaningful under single-agent registration. P&G example updated to drop the stray `scope` array.
+  - `docs/governance/campaign/specification.mdx`: replace "Multi-agent composition" with "One governance agent per account" explaining the rationale (authorization/fidelity/drift are phases, regulatory rules are encoded in the plan, specialist review composes inside the agent, one lifecycle/one token/one audit trail). Fix the remaining `governance_agent(s)` plural residue.
+  - `governance/check-governance-request` / `response` / `report-plan-outcome-request`: revert any language implying per-agent fan-out; all three are single-agent calls as originally designed.
+  - `docs/governance/campaign/tasks/check_governance.mdx`, `report_plan_outcome.mdx`: revert to the single-agent prose.
+
+  **Backwards compatibility.** Buyers with one agent registered (practically every 3.0 deployment per maintainer's reading of the ecosystem) are unaffected. Buyers that registered more than one agent per account against the previous `maxItems: 10` — if any exist — MUST collapse to a single agent; the protocol does not support routing or aggregating across multiple. Sellers that validated the `categories` field MUST treat registrations without it as valid (the field is removed, not deprecated).
+
+  **What this is not.** This PR does not address specialist governance surfaces adjacent to campaign governance — brand-safety pre-screen of creatives, property-list policy, content-standards evaluation — those are separate governance domains with their own agents and their own lifecycle. Campaign governance speaks only for the plan.
+
+- 2578146: spec(idempotency): declare `capabilities.idempotency.in_flight_max_seconds` so buyers can compute retry budgets
+
+  Closes #4406. Follow-up to #4402 (rules 9 + 10 + IDEMPOTENCY_IN_FLIGHT).
+
+  Rule 9 requires sellers to bound the lifetime of an in-flight idempotency row to their declared per-task handler timeout. That bound exists in every conformant seller's deployment but is not buyer-observable — `capabilities.idempotency` currently declares `replay_ttl_seconds` (1h–7d) only, which is far wider than a realistic handler timeout. A buyer that retries on `IDEMPOTENCY_IN_FLIGHT` must either pick an arbitrary retry budget or be told to wait up to the full `replay_ttl_seconds` ceiling.
+
+  This change adds an optional `in_flight_max_seconds` field to the `IdempotencySupported` branch of `adcp.idempotency`:
+
+  - **Optional in 3.1.** SDKs that don't see the field fall back to rule 9's order-of-magnitude SHOULD heuristic. Additive change; no existing seller is non-compliant for omitting it.
+  - **Required when `supported: true` in 4.0** — same migration path `replay_ttl_seconds` followed across the 2.x → 3.x boundary. Buyers get a guaranteed bound at the next major.
+  - **Bounded** `integer ≥ 1, ≤ 604800` at the schema layer; cross-field bound `≤ replay_ttl_seconds` is enforced by the composed-schema validation suite (JSON Schema cannot express field-relative bounds).
+  - **Forbidden on the `IdempotencyUnsupported` branch.** No replay window means no in-flight bound — mirrors the existing `replay_ttl_seconds` treatment.
+
+  Buyer SDKs use the declared value to:
+
+  - Cap individual retry waits on `IDEMPOTENCY_IN_FLIGHT` at this value rather than the much-wider `replay_ttl_seconds` ceiling.
+  - Surface meaningful "your retry will succeed or fail within N seconds" hints to operators.
+  - Treat any `error.details.retry_after` exceeding this value as a seller bug — the in-flight row cannot legitimately outlive the declared bound.
+
+  Rule 9 in `security.mdx` is updated to point at the new capability field as the primary retry-budget bound when declared; the order-of-magnitude heuristic remains the fallback for sellers that haven't yet adopted the field.
+
+- 231bc2e: spec(idempotency): add normative rules for concurrent retries and downstream reconciliation; introduce `IDEMPOTENCY_IN_FLIGHT`
+
+  Two new normative rules in `L1/security.mdx#idempotency`:
+
+  **Rule 9 — Concurrent retries / first-insert-wins.** A second request carrying the same `(authenticated_agent, account_id, idempotency_key)` MAY arrive while the first is still executing. Sellers MUST resolve the race deterministically (`INSERT … ON CONFLICT DO NOTHING` on the scope tuple) and MAY pick one of two policies, behaving consistently: **wait-and-replay** (block the second request until the first completes, return cached response with `replayed: true`), or **reject-and-redirect** (return new `IDEMPOTENCY_IN_FLIGHT` code with `error.details.retry_after`). Same key with a _different_ canonical payload during the in-flight window still returns `IDEMPOTENCY_CONFLICT` (rule 5). Verified against the canonical Python sales-agent (Wonderstruck) — its wait-and-replay implementation passes the new rule out of the box.
+
+  **Rule 10 — Crossing service boundaries / downstream reconciliation.** When a seller invokes a downstream system (SSP, ad server, payment provider) during request handling, "errors don't cache" (rule 3) is necessary but not sufficient — a crash between downstream-accepts and local-persist leaves the seller in a "downstream unknown" state. Sellers MUST adopt one of two patterns for every downstream call whose duplicate-invocation has business consequences: **write-claim-before-invoke** (persist a claim row with `downstream_request_id` before invoking; reconcile on retry by querying the downstream by that id) or **thread-buyer-key** (pass the buyer's `idempotency_key` or a deterministic seller-side derivative as the downstream's own idempotency key). The pattern "best-effort dedup on downstream response inspection" is explicitly forbidden.
+
+  **New error code: `IDEMPOTENCY_IN_FLIGHT`** (held for 3.1 per the wire-stability policy). Recovery: transient. Buyers MUST retry with the **same** `idempotency_key` after `error.details.retry_after` — minting a fresh key on this code turns a safe retry into a double-execution race.
+
+  **Transitional note on `SERVICE_UNAVAILABLE + retry_after`.** Both reference implementations today (the Python sales-agent at `wonderstruck.sales-agent.scope3.com` and the `@adcp/sdk` middleware) implement wait-and-replay (rule 9's other policy) and never need to emit `IDEMPOTENCY_IN_FLIGHT`. SDKs that previously emitted `SERVICE_UNAVAILABLE + retry_after: 1` on the in-flight branch are NOT out of compliance with rule 9 as long as they adopt wait-and-replay end-to-end — `IDEMPOTENCY_IN_FLIGHT` is only required when a seller picks reject-and-redirect. The `@adcp/sdk` middleware swap from `SERVICE_UNAVAILABLE` to `IDEMPOTENCY_IN_FLIGHT` is tracked separately (adcp-client follow-up); it's a wire-code tightening, not a behavioral change.
+
+  **Storyboard coverage.** `static/compliance/source/universal/idempotency.yaml` gains a `concurrent_retry` phase using two new cross-response check kinds (`cross_response_count_distinct`, `cross_response_field_equal`) that operate on the resolved response set across N parallel dispatches. The runner contract is documented in the new `test-kits/parallel-dispatch-runner.yaml`; runners without parallel-dispatch support skip the phase with a stable not_applicable marker. SDK/runner implementation tracked separately (adcp-client follow-up).
+
+  Author skill (`skills/call-adcp-agent/SKILL.md`) and the buyer-facing `docs/protocol/calling-an-agent.mdx` updated so buyers know to wait-and-retry on `IDEMPOTENCY_IN_FLIGHT` rather than mint a fresh key.
+
+- f44fba3: Three small cleanups from the measurement schema audit (closes audit findings §3.8 and §3.10; finishes the prose-side work for #3863).
+
+  **§3.8 — `attribution-window` dedup.** `optimization-goal.json` previously inlined a partial `attribution_window` shape with `post_click` and `post_view` but no `model`, with `post_click` required. The canonical `core/attribution-window.json` has `post_click`, `post_view`, and `model` with `model` required. Two surfaces describing the same concept with conflicting constraints. Fix:
+
+  - `optimization-goal.json` `attribution_window` collapses to `$ref attribution-window.json` so there's one canonical shape.
+  - `attribution-window.json` `model` becomes optional (was required). Absence means the seller's default attribution model applies (typically `last_touch` per industry convention). Sellers SHOULD populate `model` when committing to a specific methodology. Buyers reading delivery reports get the seller's choice when set; fall back to default when not.
+
+  **§3.10 — `dooh_metrics.calculation_notes` description tightening.** Previously a one-liner ("Explanation of how DOOH impressions were calculated") that read like a primary methodology surface. Tightened to clarify it's for **row-specific supplementary context** (a particular daypart's calculation, a venue-mix exception) — the canonical methodology declaration belongs on the measurement vendor's `get_adcp_capabilities.measurement.metrics[]` block where it's discoverable once and inherited across delivery rows. Doesn't deprecate the field — DOOH methodology genuinely has row-level exceptions worth carrying inline.
+
+  **#3863 — `forecastable-metric.json` description drift fix.** The description previously claimed `audience_size`, `measured_impressions`, `grps`, `reach`, `frequency` were forecast-only deltas. **Wrong:** `grps`, `reach`, `frequency` are also in `available-metric.json` (have been since their introduction). The actual forecast-only deltas are `audience_size` and `measured_impressions`. Description corrected. Closes the prose-cross-reference half of #3863; the schema-level enforcement of overlap (build-script work, not schema work) is deferred.
+
+  **Backwards compatibility.** All three changes are additive or relax existing constraints (the `attribution-window.model` requirement relaxation makes previously-failing payloads valid; previously-valid payloads remain valid). No breaking changes.
+
+  Closes audit findings §3.8 and §3.10. Substantially closes #3863 (prose cross-references); build-script overlap enforcement deferred to a follow-up.
+
+- 12bfb06: Add `measurement` capability block to `get_adcp_capabilities`. Closes
+  #3612 (the protocol surface piece of the per-metric catalog discovery
+  design from #3586). Unblocks #3613 (AAO crawler + index
+  implementation).
+
+  **Adds `measurement` to `supported_protocols` and `enums/adcp-protocol.json`.**
+  Measurement is a protocol-in-development. The capability block ships
+  now so measurement vendors can publish their catalogs and AAO can
+  crawl them; additional measurement tasks (reporting, attribution,
+  panel queries) and a baseline compliance storyboard land in
+  subsequent minors. Same as every other protocol — `creative` is in
+  `supported_protocols` AND has a capability block; same for
+  `governance`. Measurement follows the same model.
+
+  **Self-describing, parallels other agents.** Every AdCP agent type
+  publishes capabilities at the agent itself (sales / creative /
+  governance / brand / buying / signals / rights). Measurement now
+  follows the same pattern with a new `measurement` block whose
+  `metrics[]` array carries the per-metric catalog. The shape mirrors
+  `governance.property_features[]` (typed feature objects in an array)
+  including the `methodology_url` and `methodology_version` fields.
+
+  **Scope.** An agent claiming `measurement` computes one or more
+  quantitative metrics about ad delivery, exposure, or effect
+  (impression verification, viewability, IVT, attention, brand lift,
+  incrementality, outcomes, emissions — vendors define the surface in
+  `metrics[]`). Returns metric definitions (this block), not pricing
+  or coverage (negotiated per buy via `measurement_terms`) and not
+  live values (returned per buy via `vendor_metric_values`). Same
+  mechanical model as `compliance_testing` and `webhook_signing`.
+
+  **No closed category enum.** An earlier draft included a closed 12-value
+  `measurement-category.json` enum and a required `category` field on
+  each metric. WG review pushed back on two grounds: (1) categories
+  overlap (e.g., `brand_safety` measurement vs. governance's
+  `content_standards`), making the boundary fuzzy; (2) without a
+  buyer-side discovery primitive consuming the field, the enum was
+  adding schema surface and drift risk without earning its keep.
+  Dropped: `category` field, `measurement-category.json` enum file,
+  `metric_categories[]` on brand.json (already removed in this PR's
+  prior commit). AAO and buyer agents normalize across catalogs from
+  `metric_id`, `description`, `standard_reference`, and
+  `accreditations[]` — all already structured. If a category facet
+  proves useful once #3613's discovery primitive lands, it can be
+  added back as an open vendor-asserted string with real query
+  patterns shaping the taxonomy.
+
+  **Schema additions.**
+
+  - `protocol/get-adcp-capabilities-response.json`: new `measurement`
+    block with `metrics[]`. Each metric carries `metric_id` (required),
+    plus optional `standard_reference`, `accreditations[]` (third-party
+    certification list, distinct from `standard_reference` — accrediting
+    body, optional cert ID, validity date, evidence URL), `unit`,
+    `description`, `methodology_url`, and `methodology_version`.
+    `additionalProperties: false` with explicit `ext` slot, matching
+    the governance pattern. `uniqueItems: true` on `metrics[]` — duplicate
+    `metric_id` within one agent's catalog is a conformance bug.
+
+  **Why `accreditations[]` is separate from `standard_reference`.**
+  A metric can implement a published standard (URL points at the spec)
+  without holding independent third-party accreditation. Buyers asking
+  "is this MRC-accredited?" need a structured answer that survives URL
+  parsing — every vendor pasting the same MRC URL whether accredited
+  or not gives a false signal of comparability. The split surfaces
+  the distinction at the schema layer.
+
+  **Doc updates.**
+
+  - `docs/protocol/get_adcp_capabilities.mdx`: new `measurement` section
+    with field table, response example showing `accreditations[]` and
+    `methodology_version`, the discovery-vs-settlement framing, an
+    explicit Scope subsection ("what does claiming `measurement` mean?"),
+    and an explicit "this is a discovery surface, not a rate card" callout
+    (pricing/SLAs/coverage are negotiated per buy via
+    `measurement_terms`).
+  - `docs/registry/index.mdx`: refines the measurement-vendor discovery
+    section to reference the now-defined `measurement` capability block
+    and forward-references the AAO index endpoint (#3613) and the
+    buyer-agent direct-call docs (#3614).
+  - `core/reporting-capabilities.json`: updated `vendor_metrics[]` prose
+    to point at `get_adcp_capabilities.measurement.metrics[]` as the
+    canonical metric-definition source (was previously brand.json).
+
+  **Backwards compatibility.** All additions are optional and additive.
+  Sellers without measurement capability are unchanged; sellers with
+  measurement capability gain a structured catalog surface.
+
+  **WG review.** This is the protocol surface for measurement-vendor
+  capability declaration. Three independent expert reviews plus WG
+  pushback shaped this version: kept `measurement` in
+  `supported_protocols` per the protocol-in-development framing, added
+  `methodology_version`, added structured `accreditations[]` to separate
+  "implements a standard" from "third-party certified," dropped the
+  brand.json coarse-filter field, and dropped the closed category enum
+  in favor of letting real catalogs shape the taxonomy.
+
+  Closes #3612.
+
+- f6f90d8: Add optional `vendor: BrandRef` to two vendor-attested rows that lacked structured vendor identity, bringing them into the same identity discipline as `vendor_metric_values`, `performance-standard.vendor`, and `committed_metrics` (vendor-scope entries).
+
+  **`core/delivery-metrics.json` `viewability`** (closes #3862). Optional but RECOMMENDED — makes the viewability row self-describing so buyer agents reading delivery in isolation can attribute the numbers to a measurement vendor without joining back to `package.committed_metrics` or `package.performance_standards`. Same shape as `vendor_metric_value.vendor` for symmetry.
+
+  **`core/performance-feedback.json`** (closes #3859). SHOULD be populated when `feedback_source` is `third_party_measurement` or `verification_partner` AND a single attesting vendor exists. OMITTED for blended outputs (MMM mixes from Nielsen MMM / Analytic Partners / in-house models, multi-touch attribution that joins across vendors, clean-room outputs from LiveRamp / Habu / AWS Clean Rooms where the clean room is not itself the measurement source) — exactly the high-value third-party signals that don't have a single attesting vendor. Optional for `buyer_attribution` and `platform_analytics` (those sources are implicit from context). Described in the field; not enforced via JSON Schema `if/then`, matching the precedent set by `performance-standard.standard`. Without the BrandRef on single-vendor feedback, the row is unattributed — consumers can't verify authorization, resolve metric definitions via the vendor's `get_adcp_capabilities.measurement.metrics[]`, or route disputes.
+
+  Both fields are additive and backwards-compatible. Origin: schema audit run during PR #3843, findings §3.4 and §3.9. Aligns with the [measurement taxonomy](https://docs.adcontextprotocol.org/docs/measurement/taxonomy) doctrinal framing that vendor-attested measurement is anchored on `BrandRef → brand.json agents[type='measurement']` discoverable identities.
+
+  Doc updates: `docs/media-buy/task-reference/provide_performance_feedback.mdx` (vendor field row, example payload), `docs/media-buy/media-buys/optimization-reporting.mdx` (viewability field list).
+
+- c2e3edf: Add a per-agent REST surface at `/api/me/agents` so members can register, list, update, and remove individual agents from CI or scripts via WorkOS API key (Bearer `sk_…`) — no full-profile round-trip and no Addie/UI dependency. Reuses the same visibility gate and server-side type resolution as `PUT /api/me/member-profile`; type-resolution flips (the smuggle-protection events) are audit-logged. Writes serialize through `SELECT … FOR UPDATE` on `member_profiles` so concurrent register/update/delete calls cannot race the JSONB read-modify-write. Multi-org callers may pass `?org=…` to target a non-primary org; verification goes through `resolveUserOrgMembership`. `DELETE /api/me/agents/{url}` returns `409 unpublish_first` when the agent is currently `public` so the registry catalog and the published `brand.json` cannot silently disagree. `PATCH /api/me/agents/{url}` with a body `url` that disagrees with the path returns `400 url_immutable` rather than dropping the rename silently.
+- 0b2cf2b: Add `metric_aggregates` partition to `aggregated_totals` on `get_media_buy_delivery` — qualifier-aware delivery rollups symmetric to `committed_metrics`. Closes #3848. Supersedes #3631 and #3833 (both already closed).
+
+  **The atomic unit is now identical across contract, diff, and delivery.** Each surface carries `(scope, metric_id, qualifier, …)` rows; reconciliation collapses to a row-level join on the tuple. `committed_metrics` adds `committed_at`; `missing_metrics` strips it; `metric_aggregates` swaps it for `value` plus per-metric component fields.
+
+  **Provides the structural primitive for solving apples-to-oranges sums.** MRC and GroupM viewability define materially different thresholds and must never be combined into a single cross-buy rate. The partition shape (one row per `(metric_id, full-qualifier-set)`) makes the partition expressible; future qualifier-aware metrics (`completion_rate` × completion threshold; attention scoring × methodology if it standardizes) plug into the same shape with no schema break. Note: this PR ships the _structure_ — sellers actually emitting partitioned rows requires a forcing function from the contract surface (buyers committing to specific qualifiers via `committed_metrics`) plus seller adoption. Expect adoption to lag the structure until a real contract demand exists.
+
+  **Schema additions.**
+
+  - `media-buy/get-media-buy-delivery-response.json` `aggregated_totals.metric_aggregates`: array of discriminated rows. Two oneOf branches (`scope: standard` / `scope: vendor`), `additionalProperties: false` on both (matching `committed_metrics` symmetry), reusing the qualifier shape from `core/package.json` `committed_metrics` and the BrandRef pattern from `core/vendor-metric-value.json`. Per-metric component fields (`measurable_impressions`, `viewable_impressions`, `impressions`, `completed_views`, `spend`, `conversions`, `conversion_value`, `clicks`) inlined as siblings of `value` rather than nested in a `components` sub-object — flatter, matches the per-buy `viewability` block's existing flat shape. Per-metric required components enforced via `if/then` for the four highest-traffic metrics (`viewable_rate`, `completion_rate`, `cost_per_acquisition`, `roas`); other metrics rely on prose-described components today (full `oneOf` discriminated on `metric_id` would be 31+ branches; deferred to a future minor if conformance testing demands).
+  - `core/package.json` `committed_metrics` description updated to cross-link `aggregated_totals.metric_aggregates` and articulate the row-symmetric model across contract / diff / delivery.
+
+  **Granularity rule.** One row per `(metric_id, full-qualifier-set)`, reported at the finest available granularity. Buyers re-aggregate up if they want a coarser view. Eliminates rollup ambiguity and prevents accidental double-counting.
+
+  **Closed today, expected to diverge.** `committed_metrics.qualifier` and `metric_aggregates.qualifier` are both `additionalProperties: false` today with identical content (`viewability_standard` only). The delivery vocabulary is **expected to diverge from contract** in future minors as transparency disclosures buyers don't commit to ship delivery-only (e.g., `tracker_firing` pending #3832). New keys ship explicitly in subsequent minors on either surface.
+
+  **Unqualified metrics stay top-level; mutual exclusion MUST.** `impressions`, `spend`, `media_buy_count`, etc. remain at the top of `aggregated_totals`. `metric_aggregates` is only used for metrics with non-empty qualifier sets. **For any `metric_id` appearing in `metric_aggregates`, the corresponding top-level scalar in `aggregated_totals` MUST be omitted (not zeroed)** — sellers MUST NOT emit both. Avoids duplicate sources of truth.
+
+  **Qualifier-set drift across reports.** When a campaign gains a new qualifier mid-flight (e.g., adds `tracker_firing` partitioning in week 2 after only client-side firing in week 1), prior periods' rows remain valid at their original granularity. Buyers SHOULD NOT retroactively repartition.
+
+  **Per-buy shape stays flat.** Each individual buy is single-qualifier by definition; only the cross-buy aggregate spans qualifiers. Per-buy `totals.viewability` continues to be a flat object with its own `standard` field.
+
+  **Value typing.** Heterogeneous by `metric_id` (rate vs count vs ratio). Buyer agents MUST inspect `metric_id` before doing arithmetic — same dispatch convention as `committed_metrics`. Documented in the description and in `docs/media-buy/task-reference/get_media_buy_delivery.mdx`.
+
+  **Backwards compatibility.** Additive. The field is optional in v1 (`additionalProperties: true` on `aggregated_totals` already permitted ad-hoc partition fields like the original Vox `viewability` insertion); existing clients are unchanged.
+
+  Doc updates: `docs/media-buy/task-reference/get_media_buy_delivery.mdx` adds an "Aggregated metric partitions" section documenting the reconciliation join, granularity rule, qualifier-vocabulary asymmetry, per-buy / aggregate divergence, and value-typing dispatch.
+
+  Closes #3848.
+
+- 53e7920: Reconcile the metric vocabulary across the protocol. Closes #3858 (deprecate `metric-type` enum on `performance-feedback`); substantially addresses #3863 (four-parallel-enums cleanup) — full sub-enum restructuring deferred to a follow-up minor.
+
+  **Problem.** Four parallel metric enums grew independently with overlapping but inconsistent vocabularies:
+
+  - `available-metric.json` (30 values) — closed delivery enum used by `committed_metrics`, `required_metrics`, `reporting_capabilities.available_metrics`
+  - `forecastable-metric.json` (15 values) — forecast-time enum, mostly mirrors `available-metric` plus deltas (`audience_size`, `measured_impressions`, `grps`, `reach`, `frequency`)
+  - `performance-standard-metric.json` (5 values) — verification subset (`viewability`, `ivt`, `completion_rate`, `brand_safety`, `attention_score`)
+  - `metric-type.json` (8 values) — legacy `performance-feedback` enum mixing metrics, verification, and attribution into one list (`overall_performance`, `conversion_rate`, `brand_lift`, `click_through_rate`, `completion_rate`, `viewability`, `brand_safety`, `cost_efficiency`)
+
+  **Changes.**
+
+  ### `performance-feedback.json` (#3858)
+
+  - Adds `metric: { scope, metric_id, qualifier? }` field — the discriminated row shape symmetric with `committed_metrics` and `metric_aggregates`. Preferred over the legacy `metric_type` field for new implementations.
+  - Marks `metric_type` as **deprecated** in description and **drops it from `required`** at the schema level — the previous "still required while deprecated" pattern was internally inconsistent. Existing implementations populating `metric_type` continue to work; new implementations populate `metric` instead. Removed at the next major when `metric` becomes the canonical dispatch path.
+  - When both `metric` and `metric_type` are present, consumers MUST use `metric` for dispatch.
+  - **`metric` is also optional** — for holistic feedback (a trader flagging a campaign as underperforming without a specific metric), senders can omit `metric` entirely; `performance_index` plus the response narrative carry the signal. This preserves the workflow that legacy `metric_type: "overall_performance"` and `cost_efficiency` served.
+  - Standard-scope `metric` entries support `qualifier.viewability_standard` (MRC vs GroupM) and `qualifier.completion_source` (seller vs vendor attested). Vendor-scope entries carry the BrandRef pattern.
+  - For `brand_safety` migration: buyers who don't know the vendor's specific `metric_id` MAY populate the top-level `vendor` field and OMIT `metric` — the row stays attributable via `feedback_source` + `vendor` without forcing buyers to learn vendor-specific metric vocabularies.
+
+  ### `metric-type.json` (#3858)
+
+  - Marked deprecated in title and description.
+  - Description carries a migration table mapping each legacy value to its replacement on the new `metric` field. Meta-bucket values (`overall_performance`, `cost_efficiency`) migrate to **omitting `metric` entirely** — the previously-meaningless meta-buckets are now expressible as "no specific metric" rather than "a meta-string with no defined dispatch semantics." `conversion_rate` has no clean direct target (the protocol distinguishes ratio from count); migration suggests either feeding back `conversions` or a vendor-scope MMM/MTA conversion-rate variant. `brand_safety` migration accommodates buyers who don't know vendor-specific metric IDs (top-level `vendor` field carries source identity even when `metric` is omitted).
+
+  ### `forecastable-metric.json` (#3863, partial)
+
+  - Description clarifies which values mirror `available-metric.json` (the canonical delivery vocabulary) and which are forecast-only deltas. Forecast-only values graduate into `available-metric.json` if and when the industry converges on adding them to delivery reporting.
+  - No schema shape change in this minor; the cross-reference is documented in prose.
+
+  ### `performance-standard-metric.json` (#3863, partial)
+
+  - Description clarifies the verification-subset role and the relationship to `available-metric.json` (shared values mirror; verification-only values like `ivt`, `brand_safety`, `attention_score` flow through `vendor_metric_values` or vendor-scope `committed_metrics` entries).
+  - No schema shape change.
+
+  ### `provide_performance_feedback.mdx`
+
+  - Request parameters table updated with the new `metric` field row and the `metric_type` deprecation marker.
+  - Disambiguates the top-level `vendor` field (source of the feedback) from the nested `metric.vendor` field (vendor that defines the metric). Often the same; can differ.
+
+  **Migration.**
+
+  Implementations using `performance-feedback.metric_type` continue to work unchanged for one minor. New implementations SHOULD populate both fields during the transition window: `metric_type` for backwards-compat with consumers reading the legacy field, `metric` as the preferred dispatch surface. At the next major (4.0), `metric_type` is removed and `metric` becomes required.
+
+  **Backwards compatibility.** Additive (new field on performance-feedback). Existing consumers that ignore the new field continue to work. Deprecated `metric_type` is still required at the schema level for one minor.
+
+  **What's deferred** (#3863 follow-up). Forecast-only sub-enum extraction (split `forecastable-metric` into `delivery-metrics-shared` + `forecast-only`) and `performance-standard-metric` cross-reference enforcement at the schema level. Both are mechanical follow-ups; the prose description updates ship the conceptual reconciliation now and unblock the deprecation path on `metric-type`.
+
+  Closes #3858. Substantially addresses #3863.
+
+- 4f08ba1: Add five missing scalar metrics that production reporting carries today
+  but had no enum entry: `cost_per_completed_view`, `cpm`, `downloads`,
+  `units_sold`, `new_to_brand_units`. Closes the missing-scalars sub-item
+  of #3460.
+
+  **The scalars and where they fit.**
+
+  - `cost_per_completed_view` — CTV CPCV pricing scalar. Parallels existing
+    `cost_per_click` and `cost_per_acquisition`; the package's
+    `pricing_model` is `cpcv` when this field is the billing basis.
+  - `cpm` — Cost per thousand impressions. Universal pricing scalar across
+    CTV, display, mobile/web video, native, audio, and DOOH inventory.
+    Conspicuous absence next to `cost_per_click` before this PR; the
+    package's `pricing_model` is `cpm` when this field is the billing
+    basis. Field name aligns with the canonical `cpm` token in
+    `pricing-model.json` and `pricing-options/cpm-option.json` so buyers
+    cross-walk pricing model → reported scalar without a translation.
+  - `downloads` — IAB-standard scalar for audio/podcast inventory (IAB
+    Podcast Measurement Technical Guidelines 2.x methodology). Distinct
+    from `views`.
+  - `units_sold` — Retail-media commerce scalar. Distinct from
+    `conversions` (a single transaction may carry multiple units).
+    Attribution windows are platform-specific; sellers SHOULD declare the
+    window via `reporting_capabilities.measurement_windows` or
+    `measurement_terms` rather than encoding it in this scalar.
+  - `new_to_brand_units` — Retail-media count of units sold to first-time
+    brand buyers. Unit-volume parallel to existing `new_to_brand_rate`
+    (which carries the fraction-of-conversions metric); this is the
+    absolute unit count.
+
+  **Wired in.**
+
+  - `enums/available-metric.json`: five new enum values appended.
+  - `core/delivery-metrics.json`: five new properties (`type: number,
+minimum: 0`) added next to `cost_per_click`. Existing `new_to_brand_rate`
+    description tightened to clarify it is the fraction of `conversions`
+    (transactions), distinguishing it from the new units count.
+  - `docs/media-buy/media-buys/optimization-reporting.mdx`: metric list
+    updated.
+
+  **Sub-items already resolved on #3460.**
+
+  - **Closed-vs-open enum** — resolved by #3492 (vendor-metric extensions).
+    Closed enum stays closed; vendor-defined metrics live in the parallel
+    structured `vendor_metrics` surface anchored on the vendor's brand.json.
+  - **`completion_rate` derived ratio** — resolved by the drop-carve-out
+    call in #3472's refactor. `missing_metrics` is the symmetric mirror of
+    `available_metrics` with no carve-outs.
+
+  **Sub-item that remains as a follow-up.**
+
+  - **DBCFM cross-check with David Porzelt** on whether
+    `engagements`/`follows`/`saves`/`profile_visits` (added in #3453)
+    collide with DBCFM `Reporting`/`Performance` KPI codes. Human contact;
+    not a code change.
+
+  **Backwards compatibility.** All additions are optional. Existing reports
+  without these scalars stay conformant; sellers that adopt them populate
+  the new fields when applicable.
+
+  Closes #3460.
+
+- 6776ce4: Unify outcome measurement into the same primitives as the rest of the measurement surface — outcome metrics live in `available-metric.json`, attribution methodology and window live in the qualifier slot, and `outcome_measurement` as a dedicated field is deprecated. Closes #3857.
+
+  **The conceptual collapse.** Before this minor, the protocol had two surfaces describing overlapping subject matter:
+
+  - `delivery-metrics.json` carried outcome scalars (`conversions`, `conversion_value`, `roas`, `cost_per_acquisition`, `units_sold`, etc.) as part of seller-reported delivery — already the audit-flagged "attribution-derived but seller-reported" hybrid.
+  - `core/outcome-measurement.json` (a separate field on `product`) carried business outcome capabilities (`incremental_sales_lift`, `brand_lift`, `foot_traffic`) as free-form strings with implicit vendor identity.
+
+  These were always the same conceptual category — seller-as-measurement-vendor outcome metrics — split across two surfaces because the protocol predated the unified row-shape vocabulary established by #3576 / #3848. With the qualifier slot proven generalizable (#3877's `completion_source` joining `viewability_standard`), the two surfaces collapse cleanly.
+
+  **Schemas added.**
+
+  - `enums/attribution-methodology.json`: closed enum `["deterministic_purchase", "probabilistic", "panel_based", "modeled"]` covering the methodology axis. `deterministic_purchase` is the retail-media closed-loop default (Walmart Connect / Kroger Precision / Amazon DSP); `modeled` covers MMM and clean-room outputs; `panel_based` covers Nielsen / comScore / Edison; `probabilistic` covers statistical match without a 1:1 identifier.
+  - `enums/lift-dimension.json`: closed enum `["awareness", "consideration", "favorability", "purchase_intent", "ad_recall"]` for brand-lift dimension disambiguation. Brand lift is multidimensional in production — Kantar, Upwave, Cint, DV all report each dimension separately with its own sample size and confidence interval; the qualifier ensures rows aren't combined into a single number.
+
+  **Schemas updated.**
+
+  - `enums/available-metric.json`: adds `incremental_sales_lift`, `brand_lift`, `foot_traffic`, `conversion_lift`, `brand_search_lift` to the closed delivery vocabulary. Existing outcome scalars (`conversions`, `conversion_value`, `roas`, etc.) cover the rest. **Note: no separate `attributed_sales` entry** — that's `conversion_value` with `qualifier.attribution_methodology: "deterministic_purchase"`. The unified pattern handles the deterministic/probabilistic/modeled split via qualifier rather than parallel metric IDs.
+  - `core/delivery-metrics.json`: adds scalar properties for the five new outcome metrics, with descriptions clarifying which methodologies typically apply.
+  - **Qualifier slot expanded with three new keys** at all five sites (`core/package.json` `committed_metrics`, `media-buy/package-request.json` buyer-side `committed_metrics`, `media-buy/get-media-buy-delivery-response.json` `metric_aggregates` and `missing_metrics`, `core/performance-feedback.json` `metric`):
+    - `attribution_methodology` — closed string enum (`$ref attribution-methodology.json`)
+    - `attribution_window` — structured duration (`$ref duration.json`). **First object-valued qualifier key** — the slot was previously string-enum-only; this PR establishes that qualifier values can be structured. Schema description explicitly calls out object-valued shape and forbids shorthand strings (`"14d"`); consumers MUST dispatch on key name to know value shape, and structured-value qualifiers join on canonical (key-sorted) deep equality. Window isn't disambiguating "which version of the metric" the way `viewability_standard` does — it's parameterizing — but the join-on-`(metric_id, qualifier)` pattern handles the same-metric-different-window case correctly so the placement works.
+    - `lift_dimension` — closed string enum (`$ref lift-dimension.json`). Disambiguates `brand_lift` rows by surveyed dimension. Production reality (Kantar, Upwave, Cint, DV) reports awareness/consideration/favorability/purchase_intent/ad_recall as separate measurements; a single scalar would force vendors to either pick one or composite. Same qualifier-pattern solution as the other multi-flavored metrics.
+  - `core/outcome-measurement.json`: title and description marked **deprecated**. Description carries a migration table mapping legacy field semantics to the unified pattern. Schema retained as-is for one-minor backwards compatibility.
+  - `core/product.json` `outcome_measurement` field description marked deprecated, points at the new pattern.
+
+  **Doc updates.**
+
+  - `docs/media-buy/commerce-media.mdx`: "How products declare it" section rewritten to show the new pattern (`reporting_capabilities.available_metrics` + qualifier on commit) alongside the legacy `outcome_measurement` field for the transition window. Existing example payloads continue to use the legacy field — they validate during the deprecation window.
+  - `docs/media-buy/product-discovery/media-products.mdx`: `outcome_measurement` field description updated with deprecation note.
+  - `docs/media-buy/task-reference/create_media_buy.mdx`: qualifier section adds `attribution_methodology` and `attribution_window` with their conditional-required semantics.
+  - `docs/media-buy/task-reference/get_media_buy_delivery.mdx`: qualifier vocabulary section names all four keys.
+
+  **Migration.**
+
+  Retail-media sellers using `outcome_measurement` continue to work for one minor. New implementations declare outcome capabilities via `reporting_capabilities.available_metrics` (the same surface used for impressions, conversions, ROAS today) and pin attribution methodology + window via `qualifier` on `committed_metrics` / `metric_aggregates`. Seller-as-measurement-vendor remains the dominant retail-media topology — vendor identity is implicit (the seller) when no separate `performance_standards.vendor` BrandRef is set.
+
+  **What's deferred.**
+
+  `reporting_frequency` and `reporting_format` (the `outcome_measurement.reporting` field's dimensions) move to a follow-up extension on `reporting_capabilities` — they're a property of the seller's reporting infrastructure (daily API, weekly dashboard) rather than a per-metric concern, so they don't belong entangled with the metric definition. Existing `outcome_measurement.reporting` payloads continue to work for one minor.
+
+  **Backwards compatibility.** Additive (new metrics, new qualifier keys, new enum). Deprecated `outcome_measurement` field continues to validate. Removed at the next major when the unified pattern is canonical.
+
+  Closes #3857.
+
+- add4715: Add schema-level `not` constraints to `package-update.json` that explicitly
+  forbid the fully-immutable fields (`product_id`, `format_ids`,
+  `pricing_option_id`) from appearing in update payloads. Mirrors existing
+  MUST NOT prose with machine-checkable validation so permissive sellers
+  can no longer silently override frozen values.
+
+  `committed_metrics` is intentionally NOT in the not-list. Per the unified
+  metric-accountability design (#3576), `committed_metrics` is **append-only**
+  on update — sellers accept new entries (mid-flight metric additions) but
+  MUST reject modify/remove of existing entries via runtime validation
+  (`validation_error` with code `IMMUTABLE_FIELD`). The "you can append but
+  not modify" semantics are not expressible in JSON Schema's `not` clause,
+  so this is enforced at the seller's runtime layer rather than the schema
+  layer. The append-only contract is documented on `committed_metrics`
+  itself.
+
+  Closes #3520.
+
+- 3f7c461: Add `plays` scalar to `delivery-metrics.json` and `available-metric.json` —
+  closes a forecast↔delivery asymmetry where `plays` was declared as a
+  forecastable metric (`forecastable-metric.json:23`, `forecast-point.json:38`)
+  but absent from delivery reporting. Closes #3516.
+
+  **The shape.** Top-level `type: number, minimum: 0`. Description
+  cross-references the forecast-side definition and explicitly distinguishes
+  from `dooh_metrics.loop_plays` (per-screen rotation count) and
+  `impressions` (multiplied audience figure). Used for DOOH and broadcast
+  inventory where buyers reconcile against forecast `plays`.
+
+  Why top-level (Option A) over nesting in `dooh_metrics` (Option B):
+
+  - Forecast side declares `plays` at the same level as `impressions` /
+    `views` (top-level on `forecast-point`); reconciliation pairs cleanly
+    when the delivery-side field mirrors that placement
+  - Used for broadcast inventory too (not DOOH-only), so confining to
+    `dooh_metrics` would force a separate field for non-DOOH plays
+  - Matches the type convention of other top-level count scalars
+    (`type: number`, not the `integer` used inside `dooh_metrics`)
+
+  **Test plan** — `build:schemas`, `test:schemas`, `test:examples`,
+  `typecheck` all green.
+
+  Closes #3516.
+
+- 75793d5: feat(provenance): embedded_provenance, watermarks, accepted_verifiers, and structured rejection codes
+
+  Two new optional arrays on `provenance.json` distinguish between provenance metadata carried within the content stream (`embedded_provenance`) and content watermarks that encode an identifier or fingerprint (`watermarks`). The separation aligns with C2PA's normative taxonomy: embedded provenance maps to binding assertions and manifest embedding (Section A.7), while watermarks map to the `c2pa.watermarked.*` action family.
+
+  The verifier contract follows seller-publishes / buyer-represents / seller-confirms:
+
+  - **Seller publishes** `creative_policy.accepted_verifiers[]` — the governance agents it operates or has allowlisted, each with `agent_url`, optional `feature_id`, and optional `providers[]`. Returned on `get_products`.
+  - **Buyer represents** on each `embedded_provenance[]` and `watermarks[]` entry by attaching `verify_agent: { agent_url, feature_id? }` whose `agent_url` matches a published `accepted_verifiers[]` entry (canonicalized).
+  - **Seller confirms** by cross-checking the URL against its allowlist before any outbound call, then invoking `get_creative_features` against the matching on-list agent. Sellers MUST NOT call buyer-asserted endpoints outside their allowlist.
+
+  This closes the SSRF / exfil / phishing surface a buyer-controlled URL would otherwise create, and matches how publishers actually pick verifiers (they run their own pipeline; buyer-attached evidence is supplementary, not authoritative).
+
+  A new `provenance_requirements` object on `creative-policy.json` gives sellers structured, field-level provenance requirements: `require_digital_source_type`, `require_disclosure_metadata`, `require_embedded_provenance`. Sellers that publish a requirement MUST enforce it on `sync_creatives` with the matching error code from the new `PROVENANCE_*` family on `error-code.json`:
+
+  - `PROVENANCE_REQUIRED` — no provenance object on the creative
+  - `PROVENANCE_DIGITAL_SOURCE_TYPE_MISSING` — required `digital_source_type` absent
+  - `PROVENANCE_DISCLOSURE_MISSING` — required `disclosure` block absent
+  - `PROVENANCE_EMBEDDED_MISSING` — required `embedded_provenance` entry absent
+  - `PROVENANCE_VERIFIER_NOT_ACCEPTED` — `verify_agent.agent_url` is off the seller's `accepted_verifiers` list (cross-checked before any outbound call)
+  - `PROVENANCE_CLAIM_CONTRADICTED` — on-list verifier (called via `get_creative_features`) refutes the buyer's claim
+
+  These codes are correctable: a buyer's orchestrator reads them, fixes the creative, and resubmits without negotiating with the seller. `PROVENANCE_CLAIM_CONTRADICTED.error.details` is constrained to the audit-safe allowlist `{ agent_url, feature_id, claimed_value, observed_value, confidence, substituted_for }` so verifier responses cannot leak cross-tenant or PII data.
+
+  The `c2pa` field description on `provenance.json` is updated to note that sidecar manifest bindings break during ad-server transcoding, with a reference to `embedded_provenance` as the alternative for intermediary pipelines.
+
+  New enum files: `embedded-provenance-method.json`, `watermark-media-type.json`, `c2pa-watermark-action.json`. New compliance scenario: `protocols/media-buy/scenarios/provenance_enforcement.yaml` walks the structural-rejection contract end to end (discover requirement → reject off-list verifier → reject missing disclosure → accept corrected resubmission).
+
+  All wire additions are optional and additive; existing agents that do not read the new fields are unaffected.
+
+  Closes #2854 (Option A: must-carry baseline expansion + Track 1: embedded provenance field shape).
+
+- 6ff3f9d: Reconcile `available-metric` enum with `delivery-metrics.json` so every
+  declarable metric has a corresponding property in the delivery payload.
+
+  **Why.** A buyer that says "I can only use products that report
+  `completed_views`" only has accountability if the enum used at the discovery
+  layer is a 1:1 mirror of what reporting can actually return. The enum had
+  drifted from the property set:
+
+  - `video_completions` was listed in the enum but had no corresponding property
+    in `delivery-metrics.json` — the property was renamed to `completed_views`
+    in a prior release (per `docs/reference/release-notes.mdx` §7) and the enum
+    alias was never cleaned up. A seller declaring it in `available_metrics`
+    was advertising a metric they could not report.
+  - Four scalar properties on `delivery-metrics.json` (`engagements`, `follows`,
+    `saves`, `profile_visits`) had no enum entries, so a product that reports
+    social/social-platform engagements had no way to declare so at discovery.
+
+  **Changes.**
+
+  - `enums/available-metric.json`: remove `video_completions`; add `engagements`,
+    `follows`, `saves`, `profile_visits`. Object/namespace entries (`viewability`,
+    `quartile_data`, `dooh_metrics`) remain — they map to namespace properties
+    in `delivery-metrics.json`.
+  - `core/reporting-capabilities.json`: example updated to use `completed_views`.
+  - `docs/media-buy/media-buys/optimization-reporting.mdx`: metric list rewritten
+    to match the reconciled enum (drops the stale `video_completions` entry,
+    adds `engagements` / `follows` / `saves` / `profile_visits` /
+    `new_to_brand_rate`). Notes platform variance for `saves`
+    (Pinterest "repins", TikTok "video_saves").
+  - `docs/media-buy/task-reference/create_media_buy.mdx`: `requested_metrics`
+    examples updated to `completed_views`.
+  - `server/src/training-agent/publishers.ts`: training-agent fixture
+    `reportingMetrics` arrays use `completed_views`.
+
+  **Vocabulary provenance.** `completed_views` and `engagements` follow IAB/MRC
+  and VAST 4 conventions. `follows`, `saves`, and `profile_visits` are
+  platform-native names (Meta/TikTok/Pinterest); AdCP is setting these as the
+  canonical aliases for cross-platform reporting since IAB does not define
+  social-platform engagement scalars.
+
+  **Backwards compatibility.** Removing `video_completions` from the enum is a
+  validation-constraint change — minor-bumped per the schema-publication-at-merge
+  policy. Any seller that had populated `available_metrics: ["video_completions"]`
+  was already non-functional (no `video_completions` field in delivery responses
+  to populate, only `completed_views`). Buyers that filtered against
+  `video_completions` on the discovery side should switch to `completed_views`.
+
+  This unblocks a follow-up that adds `required_metrics` to `get_products` and
+  `missing_metrics` to `get_media_buy_delivery` for end-to-end metric
+  accountability through the media buy lifecycle.
+
+  **DBCFM KPI cross-reference.** The DBCFM `Reporting`/`Performance` KPI
+  vocabulary has not been mapped into AdCP (PRs #1594, #1605, #1664 covered
+  price/business-entities/proposal-lifecycle; measurement block is out of
+  scope). No string-level or semantic collision exists at merge time. When the
+  DBCFM measurement mapping is eventually added, note that `engagements`
+  corresponds to DBCFM `Interaktionen`, `follows` to `Follower-Gewinn`, `saves`
+  to `Gespeichert`, and `profile_visits` to `Profilbesuche`. No aliasing is
+  required — the AdCP names are unambiguous — but a cross-reference note will be
+  needed in the DBCFM mapping doc (tracked in #3460).
+
+  **`completion_rate` is a derived ratio.** `completion_rate =
+completed_views / impressions` — it is derivable, not independently
+  reportable. The planned `missing_metrics` check in `get_media_buy_delivery`
+  must treat ratio metrics as derivable to avoid false
+  `metric_accountability_breach` hints. This is a design signal for the
+  `required_metrics`/`missing_metrics` follow-up; it does not affect this PR.
+
+- 16147ac: Add `redirect_reason` and `redirect_effective_at` to both redirect variants in `brand.json` (Authoritative Location Redirect and House Redirect).
+
+  Today, when a brand.json transitions from a portfolio document to a redirect (e.g., during M&A — Dentsu becomes a House Redirect to WPP), DSPs / crawlers / prebid configs sit on stale cached state for whatever their TTL is. Free-text `note` is human-readable but not machine-parseable.
+
+  `redirect_reason` is an enum (`acquisition`, `divestiture`, `rebrand`, `regional`, `legacy`, `consolidation`, `other`) that consumers SHOULD use to inform cache TTL: in-transition reasons (`acquisition`, `divestiture`, `rebrand`, `consolidation`) suggest the resolved target is moving and consumers SHOULD shorten cache TTL until stable; stable reasons (`regional`, `legacy`) keep standard caching.
+
+  `redirect_effective_at` is an ISO 8601 timestamp. Caches **MUST** treat any entry cached before this timestamp as stale and re-fetch through the redirect — this is the hard invariant that closes the cache-poisoning gap during transitions, regardless of TTL.
+
+  Both fields are optional and additive. Existing redirect publishers continue to work unchanged.
+
+  Motivated by review of the distributed brand.json RFC ([#3533](https://github.com/adcontextprotocol/adcp/pull/3533)) — the M&A migration story uses existing redirect variants, and this PR makes that ergonomic.
+
+- f7f6600: spec(request-signing): add `protocol_methods_*` namespace to `request_signing` capability; widen test-agent strict route to enforce it (closes #4318, #4314)
+
+  `request_signing.supported_for` / `required_for` carry **AdCP protocol operation names** (`create_media_buy`, `update_media_buy`, …). They have always been silent on **JSON-RPC protocol methods** like `tasks/cancel` and `tasks/get` — methods that traverse the same authenticated channel as `tools/call` (auto-registered by MCP and defined by A2A 0.3.0 §7.x), but are not AdCP operations and MUST NOT be conflated with the AdCP-tool namespace per the existing normative rule at `security.mdx:927`. Buyers signing `tasks/cancel` on abort had no spec-grounded way to know whether the seller's verifier covered it; the only defensible default was to over-sign on best-effort.
+
+  This change adds three sibling fields to `request_signing` for sellers to declare verifier coverage of protocol methods:
+
+  ```jsonc
+  {
+    "request_signing": {
+      "supported": true,
+      "supported_for": ["create_media_buy", "update_media_buy"],
+      "required_for": ["create_media_buy"],
+      "protocol_methods_supported_for": ["tasks/cancel", "tasks/get"],
+      "protocol_methods_required_for": ["tasks/cancel"]
+    }
+  }
+  ```
+
+  Schema enforces the namespace split via `pattern: "/"` on items — JSON-RPC method strings (containing `/`) MUST appear here; AdCP tool names (no `/`) MUST appear in `supported_for` / `required_for`. `protocol_methods_required_for` is `subset_of` `protocol_methods_supported_for`; `protocol_methods_warn_for` is `disjoint_with` `protocol_methods_required_for` and `subset_of` `protocol_methods_supported_for` (mirrors AdCP-namespace rules). `identity.brand_json_url` is now `required_when` any of the new fields is non-empty.
+
+  Normative text added to `docs/building/by-layer/L1/security.mdx`:
+
+  - The `protocol_methods_*` arrays are matched against the JSON-RPC envelope's `method` field, not the `tools/call` `params.name`.
+  - The same RFC 9421 covered components apply to JSON-RPC method calls (`@target-uri`, `@method`, `content-digest` per the seller's `covers_content_digest` policy, `authorization` when present).
+  - Buyers MUST NOT infer protocol-method coverage from `supported_for` / `required_for`.
+
+  `test-agent.adcontextprotocol.org` strict route (`/<tenant>/mcp-strict`) is widened to enforce the new bucket: `STRICT_REQUIRED_FOR` adds `update_media_buy` and `sync_creatives` (so a buyer that signs the initial create but forgets follow-on mutations gets a 401 instead of a silent green light), and a new `STRICT_PROTOCOL_METHODS_REQUIRED_FOR = ['tasks/cancel']` constant feeds the SDK verifier through a new namespace-aware `mcpOperationResolver`. The wire response from `get_adcp_capabilities` splits the bundle so AdCP tool names emit on `required_for` and JSON-RPC methods emit on `protocol_methods_required_for`. Closes the original `tasks/cancel`-on-abort regression-test ask in adcp-client#1617 Phase 2.
+
+  The earlier #4314 proposal of an `X-Test-Require-Signing` per-session header is **not** adopted: per the triage, header-driven per-session enforcement contradicts `security.mdx:927` (declaration-enforcement coherence) and the SDK's verifier architecture (singleton capability objects, eagerly-built authenticators). Strict-route enforcement on `/mcp-strict` is the spec-coherent path.
+
+  No `VerifierCapability` (SDK type) shape change — the SDK's flat `required_for` array remains; namespace separation lives on the wire and in storyboard runners, not in the verifier match step.
+
+- dececcd: Add end-to-end metric accountability through the media buy lifecycle: buyers
+  can now require specific reporting metrics at discovery time, and delivery
+  reports surface any gaps in the contract.
+
+  **Why.** Without this, a buyer asking for `completed_views` on a CTV CPCV buy
+  discovers metric availability through `reporting_capabilities.available_metrics`
+  on each product, then has to manually filter — and at delivery time there is
+  no field that flags when an advertised metric was not produced. The closest
+  existing primitive (`required_performance_standards`) is for guarantee
+  thresholds (e.g., "70% MRC viewability") with vendor selection, not for
+  capability-level metric discovery.
+
+  **Changes.**
+
+  - `core/product-filters.json`: new `required_metrics` field on `get_products`
+    filters. Sellers MUST silently exclude products whose
+    `reporting_capabilities.available_metrics` is not a superset
+    (filter-not-fail; do not return an error). The product's declared
+    `available_metrics` becomes the binding reporting contract carried into
+    the resulting media buy — the same vocabulary computes `missing_metrics`
+    on `get_media_buy_delivery`.
+  - `media-buy/get-media-buy-delivery-response.json`: new `missing_metrics`
+    field on each `by_package[]` entry. Lists metrics from the product's
+    `available_metrics` that are NOT populated in this report. Empty array (or
+    absent) indicates clean delivery; non-empty signals an accountability
+    breach. Sellers MUST exclude metrics not yet measurable for the current
+    `measurement_window` (e.g., post-IVT counts during the live window) —
+    those will appear (or not) when a wider window supersedes this report
+    via `supersedes_window`.
+  - `docs/media-buy/task-reference/get_products.mdx`: documents the new filter,
+    filter-not-fail semantics, and the derived-ratio carve-out.
+  - `docs/media-buy/task-reference/get_media_buy_delivery.mdx`: documents the
+    `missing_metrics` field as the accountability signal.
+  - `static/compliance/source/protocols/media-buy/scenarios/measurement_accountability.yaml`:
+    new conformance storyboard exercising the full lifecycle — discovery with
+    `required_metrics`, create, simulated delivery, and delivery-report shape
+    validation. Storyboard validates schema-level contract; semantic
+    enforcement (verifying the seller honestly populates `missing_metrics`)
+    is left to a follow-up that extends the test controller with
+    metric-omission scenarios.
+
+  **No additional field on `create_media_buy`.** The product's declared
+  `available_metrics` carries forward as the reporting contract — adding a
+  new field on the buy would duplicate that, and `measurement_terms` /
+  `performance_standards` already cover guarantee-level commitments at the
+  package level.
+
+  **Backwards compatibility.** Both fields are optional and additive. Existing
+  sellers that do not populate `missing_metrics` are interpreted as "no breach"
+  (field absent = clean delivery), so existing reports remain conformant.
+  Buyers that omit `required_metrics` see the same behavior as today.
+
+  **Hint kind follow-up.** A dedicated `metric_accountability_breach` storyboard
+  hint kind (with Diagnose/Locate/Fix/Verify formatter) is deferred to a
+  follow-up @adcp/client PR — for now, breach is detectable via standard
+  schema validation on the delivery response and the storyboard runner's
+  `field_present` check on populated metrics.
+
+  Refs #3460.
+
+- e52f78e: Add normative `response_schema_validator_semantics` clause to `runner-output-contract.yaml`.
+
+  Runners MUST apply the referenced JSON schema with a draft-07 compliant validator that honours the schema's own `additionalProperties` declaration without process-level override. Configuring AJV `removeAdditional: 'all'` or Zod `.strict()` on derived schema objects in a way that contradicts the schema's `additionalProperties: true` declaration is a conformance violation. Addresses issue #4419, where the comply runner produced false-negative verdicts for spec-valid seller responses that included optional or newly-added fields (`authorization`, `sandbox`).
+
+- f23c966: Add `search_brands` task to the brand protocol.
+
+  Provides a natural-language brand discovery verb for IP desks that need to find brands on an agent's roster before they have a known `brand_id`. Returns lightweight brand stubs (public identity tier) that feed directly into `get_brand_identity` or `get_rights` without an extra identity-resolution round-trip.
+
+  New schemas (experimental): `search-brands-request.json`, `search-brands-response.json`. New task type `search_brands` added to stable `task-type.json` enum.
+
+  Closes #3480.
+
+- 6ddfea9: Lift sole-stateful-step cascade exemption into `runner-output-contract.yaml` as normative MUST language. The spec was previously silent on what happens when the sole stateful step in a phase grades `not_applicable`, `missing_tool`, or `missing_test_controller` — causing runner divergence (the TS SDK exempts the cascade; other runners may not). Adds a top-level `cascade_rules` section with `default_cascade` and `sole_stateful_step_exemption` rules. Also bumps the contract's own `version` field from `2.0.0` → `2.1.0`.
+- 7525019: Add `identity.brand_json_url` to `get_adcp_capabilities` response — capabilities-level pointer to the operator's brand.json so verifiers can bootstrap from an agent URL to that agent's signing keys without out-of-band knowledge of the operator domain. Closes the discovery gap in the request-signing chain (capabilities → `identity.brand_json_url` → brand.json → `agents[]` → `jwks_uri` → JWKS).
+
+  **What's new in `static/schemas/source/protocol/get-adcp-capabilities-response.json`:**
+
+  - New `brand_json_url` field inside the existing `identity` block (HTTPS URI). Co-located with `identity.key_origins`, `per_principal_key_isolation`, `compromise_notification` — all the trust-posture fields that depend on it. Naming intentionally distinguishes from `sponsored_intelligence.brand_url`: `brand_url` is reserved for "the brand being advertised" contexts; `brand_json_url` names the file artifact (the operator's brand.json), independent of whether the operator is a single brand, a house, an agency, or a pure operator record.
+  - Schema-optional in 3.x; storyboard-enforced when the agent declares any signing posture (`request_signing.supported_for`/`required_for` non-empty, `webhook_signing.supported === true`, or any `identity.key_origins` subfield). Becomes schema-required in 4.0 for responses declaring `supported_versions` containing any 4.x release.
+  - Structured constraints (required-when rules, verifier constraints, distinct-from relationships) lifted into a new `x-adcp-validation` extension keyword on the field. Codegen consumers get a tight 2-sentence JSDoc; the storyboard runner and SDK validators consume the structured rules programmatically. See `docs/reference/schema-extensions.mdx` for the convention.
+
+  **What's new in `docs/building/implementation/security.mdx`:**
+
+  - §"Discovering an agent's signing keys via `brand_json_url`" — 8-step verifier algorithm with eTLD+1 origin binding (pinned PSL snapshot required), `authorized_operators[]` opt-in for SaaS-platform-as-operator deployments, mandatory `identity.key_origins` consistency check (purpose-AND-role, with sell-side webhook publisher-pin carve-out), no-redirect rule on brand.json fetch, body cap and timeout budgets, negative-cache 60s floor.
+  - Eight new `request_signature_*` rejection codes with detail fields and remediation column: `brand_json_url_missing`, `capabilities_unreachable`, `brand_json_unreachable`, `brand_origin_mismatch`, `agent_not_in_brand_json`, `brand_json_ambiguous`, `key_origin_mismatch`, `key_origin_missing`.
+  - Trust-root distinction: brand.json operator-attested; adagents.json publisher-attested; agent never self-attests.
+  - Quickstart subsection mirroring §796 — 6 numbered steps + 15-line pseudocode for implementing a `brand_json_url`-based verifier.
+  - Reference-implementation paragraph naming `@adcp/client` (TypeScript), `adcp` (Python), `adcp-go` (Go) with their `resolveAgent` / `getAgentJwks` / `verify_request_signature` signatures and the `npx @adcp/client resolve <url>` CLI.
+
+  **Backwards compatibility:** Strictly additive. Verifiers that ignore `identity.brand_json_url` continue to work. The full design (with reviewer history, multi-tenant operator handling, SDK + CLI integration, naming-convention discussion, and rejected hosted-AAO-resolver alternative) is in `specs/capabilities-brand-url.md`.
+
+  **Adopting from 3.0 (no version bump required).** The wire shape is forward-compatible — 3.0-conformant agents can populate and read the field today without waiting for the 3.x bump. A 3.0 seller MAY emit `identity.brand_json_url` on its capabilities response and a 3.x verifier picks it up automatically; a 3.0 verifier MAY read it opportunistically and run the 8-step chain when present, falling back to existing out-of-band agent → operator mapping when absent. The chain itself is plain HTTPS fetches and JSON parsing — no 3.x SDK required. AdCP doesn't backport new schema fields to patch releases (3.0.x), but 3.0-pinned implementers building signature verification today (e.g., Scope3) can ship the field now and let the 3.x rollout happen passively. See [security.mdx §Discovering an agent's signing keys](https://adcontextprotocol.org/docs/building/implementation/security#discovering-an-agents-signing-keys-via-brand_json_url) for the verifier algorithm.
+
+- 1323f39: spec(specialisms): add `sponsored-intelligence` to `AdCPSpecialism` (preview)
+
+  Adds `sponsored-intelligence` to the `AdCPSpecialism` enum so SI agents have a wire-level specialism ID to claim, with the same dispatch parity as `signal-marketplace`, `creative-template`, `governance-spend-authority`, and the other agent shapes. SDKs (e.g. `@adcp/sdk` v6) can now key SI dispatch off the specialism ID instead of routing through escape-hatch handler bags.
+
+  Shipped as `status: preview` while the four SI lifecycle tools (`si_get_offering`, `si_initiate_session`, `si_send_message`, `si_terminate_session`) remain `x-status: experimental`. Per the preview-status contract, claims of this specialism are graded as `{ status: "preview", passed: null, reason: "storyboard not yet defined" }`; conformance for SI agents continues to be exercised by the `sponsored-intelligence` protocol baseline at `/compliance/{version}/protocols/sponsored-intelligence/`. Promotes to `stable` (with `required_tools` and a graded storyboard) when the SI tools graduate.
+
+  Closes #3961.
+
+- 4e96782: Add optional `requires` field to the storyboard schema for whole-storyboard runtime requirement gating.
+
+  Third-party runners can now declare per-storyboard requirements (`controller`, `seeded_state`, `real_wire`) that the runner evaluates at load time before executing any steps. Storyboards without the field run unchanged. The `requirement_unmet` skip reason is added to runner-output-contract.yaml to match the skip reason already emitted by `@adcp/sdk@^6.16.0` (adcp-client#1635).
+
+- cf889f2: feat(media-buy): `supports_proposals` capability flag — closes #3844
+
+  Adds a wire-level capability flag at `media_buy.supports_proposals` (boolean) so the storyboard runner can gate `proposal_finalize` cleanly, and folds the scenario into `sales-guaranteed.requires_scenarios`.
+
+  `get-adcp-capabilities-response.json`:
+
+  - New `media_buy.supports_proposals` boolean. A declaration of `true` is a commitment the seller will be graded against (return at least one entry in `proposals[]` for `buying_mode: 'brief'`; honor `action: 'finalize'` to transition draft → committed), not just a feature flag. Full-service guaranteed sellers (premium pubs, broadcast, CTV) declare `true`; auction-based PG, retail SKU, and quoted-rate direct-buy flows declare `false`.
+
+  `media-buy/scenarios/proposal_finalize.yaml`:
+
+  - Adds `requires_capability: { path: media_buy.supports_proposals, equals: true }`. Sellers that explicitly declare `false` skip the scenario as `capability_unsupported`; sellers that declare `true` (or omit the field per the runner's absence semantics) are graded against it.
+
+  `specialisms/sales-guaranteed/index.yaml`:
+
+  - Adds `media_buy_seller/proposal_finalize` to `requires_scenarios`. Now safe — capability-gated. Narrative updated to remove the "tracked at #3844" caveat.
+
+  `specialisms/sales-proposal-mode/index.yaml` and `enums/specialism.json`:
+
+  - Deprecation note for `sales-proposal-mode` updated to point sellers at the migration path: drop the specialism, declare `sales-guaranteed` plus `media_buy.supports_proposals: true`. Storyboard retained through 3.x for backward compat; removed at 4.0.
+
+  Refs: #3823 (taxonomy consolidation), #3840 (sales-proposal-mode deprecation), #3844 (this).
+
+- 48e140f: feat(training-agent): impairment tracking on media buys — creative-status transitions propagate to media_buy.impairments[].
+
+  Closes #4719. Two storyboards added in #4677/#4685 (`media_buy_seller/dependency_impairment` and `dependency_impairment_cardinality`) needed full impairment-tracking machinery: when a creative referenced by a media buy's package transitions to `rejected`, the buy MUST surface `health: "impaired"` and an `impairments[]` entry; when the buyer recovers via assignment swap, the impairment MUST clear.
+
+  **Model.** Adds `impairments?: Impairment[]` to `MediaBuyState` (`server/src/training-agent/types.ts`). Impairment shape mirrors `static/schemas/source/core/impairment.json` — `impairment_id`, `resource_type`, `resource_id`, `package_ids`, `transition`, `reason_code`, `observed_at`.
+
+  **Propagation.** `comply-test-controller.ts:forceCreativeStatus` now calls `propagateCreativeImpairment` after mutating creative status. Walks `session.mediaBuys`, finds buys whose packages reference the creative, and appends/removes an impairment entry per direction (`approved → rejected` appends; `rejected → approved` removes). Idempotent on re-emission.
+
+  **Recovery.** `handleUpdateMediaBuy`'s `creative_assignments` replacement path recomputes the buy's open impairments: any creative-impairment whose `resource_id` is no longer referenced by any package on the buy is dropped. This is the canonical recovery vector — the buyer swaps the offline creative for an approved sibling.
+
+  **Response surface.** `handleGetMediaBuys` now emits `health` (`'impaired'` when `impairments.length > 0`, else `'ok'`) and `impairments[]` per the spec.
+
+  **Comply config.** `force_creative_status` adapter wired into the `/sales` tenant's `buildSalesComplyConfig` (was missing — the storyboards reported `force_scenario_unsupported`).
+
+  **Storyboard scenario adjustments.** The v6 SDK's `SalesPlatform.syncCreatives(creatives, ctx)` signature drops the request-level `assignments[]` field — the platform method has no surface for inline assignments. Both dependency_impairment scenarios are restructured to do the binding via `update_media_buy.packages[].creative_assignments` after `sync_creatives`, which is the spec's canonical surface for the binding anyway. Filed upstream at `adcontextprotocol/adcp-client#1842` to thread assignments to the platform.
+
+  `dependency_impairment_cardinality` also needed an explicit `bid_price` on its `create_media_buy` request — the product returned for its slightly-different brief picks an auction-pricing option as `pricing_options[0]`, and the seller correctly requires `bid_price` for auction. The parent `dependency_impairment` scenario happens to land on a fixed-price option and didn't need it.
+
+  Sales floor lifts from 72:340 to 74:380 (+1-clean buffer below observed 75:398).
+
+  Files:
+
+  - `server/src/training-agent/types.ts` — `MediaBuyState.impairments`, `Impairment` interface.
+  - `server/src/training-agent/comply-test-controller.ts` — `propagateCreativeImpairment`, called from `forceCreativeStatus`.
+  - `server/src/training-agent/task-handlers.ts` — `health`/`impairments` in `handleGetMediaBuys`; assignment-swap impairment clearing in `handleUpdateMediaBuy`.
+  - `server/src/training-agent/tenants/comply.ts` — `force_creative_status` adapter.
+  - `static/compliance/source/protocols/media-buy/scenarios/dependency_impairment.yaml` — split `sync_creative_with_assignment` into `sync_creative` + `assign_creative_to_package`.
+  - `static/compliance/source/protocols/media-buy/scenarios/dependency_impairment_cardinality.yaml` — same split + `bid_price: 10.0` on packages.
+  - `.github/workflows/training-agent-storyboards.yml`, `scripts/run-storyboards-matrix.sh` — floor bump.
+
+- 868a051: feat(schema): add `result` and `include_result` to `tasks/get` request/response (closes #3123)
+
+  `tasks/get` had no typed field for the completion payload — buyers polling an async `create_media_buy` (or any submitted-arm task) could see `status: completed` but had no schema-backed path to retrieve `media_buy_id` and `packages`. The push-notification webhook schema already defined this pattern correctly (`result: $ref async-response-data.json`); the polling API simply never got the same field.
+
+  **Schema changes (both additive, non-breaking):**
+
+  - `static/schemas/source/core/tasks-get-response.json` — adds optional `result: $ref /schemas/core/async-response-data.json`. Present when `status` is `completed` and `include_result: true` was requested; absent otherwise. For `failed`/`canceled` tasks, sellers continue to use the existing `error` field — `result` is for the success terminal only. Mirrors the `result` field in `mcp-webhook-payload.json` so push and pull paths return the same payload shape.
+  - `static/schemas/source/core/tasks-get-request.json` — adds optional `include_result: boolean` (default `false`). Signals that the caller wants the completion payload on the response.
+
+  **Docs:**
+
+  - `docs/protocol/calling-an-agent.mdx` — adds a completed `tasks/get` example showing the `result` field, closing the documentation gap identified in the issue.
+  - `docs/building/implementation/task-lifecycle.mdx`, `async-operations.mdx`, `error-handling.mdx`, `orchestrator-design.mdx` — re-introduces `include_result: true` in the polling examples that patch #3127 stripped (now spec-backed by this PR's schema additions).
+
+  Non-breaking: `result` is optional on both request and response. Sellers omitting it on non-completed tasks or on requests without `include_result: true` remain spec-conformant. Existing `adcp-client` consumers relying on informal `additionalProperties` passthrough continue to work; the typed field gives SDKs a stable, named field to key on.
+
+  Unblocks adcp-client#967 (polling-cycle hardening).
+
+- 1e44c04: TMP Identity Match: add required `seller_agent_url` to the request and make
+  `package_ids` optional.
+
+  **Why.** The buyer's identity-match service already keeps the authoritative
+  set of active packages it has registered per seller. Carrying that set on
+  every request was redundant and forced publishers to enumerate ALL active
+  packages on every call to avoid the set-correlation attack on Context
+  Match. Identifying the seller by URL lets the buyer resolve the package
+  set itself.
+
+  **Changes to `static/schemas/source/tmp/identity-match-request.json`.**
+
+  - New required field `seller_agent_url` (`string`, `format: uri`). The
+    seller agent's API endpoint URL. Compared using the AdCP URL
+    canonicalization rules, consistent with `seller_agent.agent_url` on
+    `AvailablePackage` and `agent_url` in `adagents.json`.
+  - `package_ids` is now optional. When omitted, the buyer evaluates against
+    the full active set registered for `seller_agent_url`. When provided,
+    the ALL-active-packages rule still applies — partial sets remain a
+    correlation risk.
+  - Top-level description updated to reflect both modes.
+
+  **Spec changes alongside the schema.**
+
+  - Reversed prior stance forbidding seller identity on `identity_match_request`. The "What This Is Not" / SellerAgentRef guidance has been narrowed to apply only to `context_match_request`.
+  - Added a fail-closed rule: when `seller_agent_url` matches no seller for which the buyer has registered active packages, the buyer MUST return an empty `eligible_package_ids`, not fall back to another seller's set.
+  - Defined precedence when both `seller_agent_url` and `package_ids` are present: buyer evaluates against the intersection of its registered active set and `package_ids`; unknown IDs are silently dropped (not error-surfaced) so the response cannot leak registry membership.
+  - Reframed the package-set-decorrelation invariant as **statistical independence of `package_ids` from the current placement**, with two acceptable modes: all-active and fuzzed (random sample padded with synthetic non-existent IDs that the buyer silently drops). The page-specific subset remains forbidden.
+  - Strengthened temporal decorrelation: random delay alone leaks the pairing through ordering. Publishers SHOULD also randomize whether Context Match or Identity Match is sent first — each opportunity SHOULD have a roughly equal probability either way.
+
+  **Privacy boundary.** `seller_agent_url` identifies the seller agent, not
+  the user; no leakage across the identity boundary. Routers do NOT strip
+  it (unlike `country`) — buyers need it to resolve the package set.
+
+  **Backwards compatibility.** Breaking for the experimental TMP schema
+  (`x-status: experimental`): callers MUST now send `seller_agent_url`. The
+  relaxation of `package_ids` is non-breaking on its own — previously valid
+  requests remain valid as long as they also include `seller_agent_url`.
+
+- b44996f: spec(manifest): publish `manifest.json` + structured `enumMetadata` to stop SDK drift (adcp#3725)
+
+  Adds two additive artifacts to every released schema bundle:
+
+  1. **`enums/error-code.json` gains an `enumMetadata` block.** Every error code now carries structured `recovery` (correctable | transient | terminal) and `suggestion` fields. SDKs MUST consume this block instead of parsing `Recovery: X` prose out of `enumDescriptions`. A build-time lint rejects any drift between the structured value and the prose. Root cause for adcp-client#1135 (17 missing codes, 3 wrong recovery classifications shipped in TS SDK for over a year).
+  2. **`manifest.json` at `/schemas/{version}/manifest.json` (and `/schemas/latest/manifest.json` for nightly codegen).** Single canonical artifact listing every tool (with `protocol`, `mutating`, `request_schema`, `response_schema`, `async_response_schemas`, `specialisms`), every error code (with `recovery`, `description`, `suggestion`), an `error_code_policy` block (defining `default_unknown_recovery` so SDKs handle non-spec codes from non-conforming sellers correctly), and every storyboard specialism (with `protocol`, `entry_point_tools`, `exercised_tools`). Validates against `/schemas/{version}/manifest.schema.json`. Generated deterministically from existing source — no new authored content. Lets SDKs derive their internal tool/error tables from one place at codegen time instead of hand-transcribing the spec.
+
+  `mutating` is derived using the same classifier the idempotency-key lint enforces (single source of truth — manifest and lint can never disagree). The read-only verb pattern was tightened in the process: it now anchors at the start so tools like `create-collection-list` and `delete-property-list` are no longer mis-classified as read-only because they happen to contain `-list-` mid-name. `search-` was added as a read-only verb.
+
+  Specialisms expose two distinct tool sets per #3725 review feedback: `entry_point_tools` (the curated minimal contract from `index.yaml.required_tools` — what the spec asserts implementers MUST ship) and `exercised_tools` (the full surface — union of own phases and every linked scenario, derived by walking `phases[].steps[].task` and resolving `requires_scenarios`). SDK authors should size their tool registration against `exercised_tools` to ensure they handle every call the conformance kit will make.
+
+  Migration: SDKs targeting 3.0.x continue to work unchanged — `enumDescriptions` and the existing `index.json` are retained verbatim. SDKs targeting 3.1+ should switch to `enumMetadata` for error recovery and `manifest.json` for tool/specialism enumeration. The prose "Recovery: X" sentence embedded in each `enumDescriptions` value is stripped from the manifest's per-code `description` to avoid double-encoding; it remains in `enumDescriptions` for the human-readable narrative until a future minor formally deprecates it. Until then, the lint guarantees both surfaces stay synchronized.
+
+- 1652b93: Unify metric accountability into a single timestamped contract array
+  covering both standard and vendor-defined metrics. Reshapes
+  `package.committed_metrics` and `by_package.missing_metrics` from
+  string arrays to discriminated object arrays. Closes the audit gap
+  for vendor metrics (#3519), adds mid-flight contract amendments
+  (#3518), and supersedes the parallel-array design that shipped
+  hours ago in #3510.
+
+  **Why a unified shape.** AdCP had grown five different metric adjectives
+  (`available`, `required`, `committed`, `requested`, `missing`) across
+  two parallel surfaces (standard via the closed `available-metric.json`
+  enum; vendor via the structured `vendor_metric_extensions`). The contract
+  layer (committed/missing) is the right place to unify because:
+
+  1. Buyer's reconciliation code is simpler — one array walk, one shape
+  2. The contract is the "agreement reached" — it doesn't matter where
+     the metric came from (closed enum vs vendor extension)
+  3. Audit is symmetric — `missing_metrics` covers everything that was
+     committed but not delivered, regardless of metric scope
+  4. Mid-flight amendments fit naturally — every entry is timestamped, so
+     day-1 commitments and mid-flight additions share one shape
+
+  The capability layer (`reporting_capabilities.available_metrics` and
+  `vendor_metrics`) stays separate — capabilities use the closed vocabulary
+  upstream, contracts use the unified shape because they need timestamps
+  and vendor scoping.
+
+  **Schemas added.**
+
+  - `enums/metric-scope.json`: discriminator enum `["standard", "vendor"]`.
+    Tags entries in unified metric arrays so consumers can branch on a
+    literal string instead of inferring from field presence. Matches the
+    existing AdCP discriminator pattern (`refinement_applied`,
+    `incomplete[].scope`).
+
+  **Schemas reshaped.**
+
+  - `core/package.json` `committed_metrics`: was `string[]` from
+    `available-metric.json` enum + parallel `committed_vendor_metrics`
+    array. Now a single `[{scope, metric_id, vendor?, committed_at}]`
+    array covering both. Each entry carries an explicit `committed_at`
+    timestamp, so the array also serves as the contract amendment ledger.
+    Day-1 entries share `committed_at = create_media_buy.confirmed_at`;
+    mid-flight additions appended via `update_media_buy` carry their own
+    timestamps. Append-only — sellers MUST reject attempts to modify or
+    remove existing entries with `validation_error` (suggested code:
+    `IMMUTABLE_FIELD`). The standalone `committed_vendor_metrics` field
+    is **deleted**; vendor entries now live in the unified array with
+    `scope: "vendor"`.
+  - `media-buy/get-media-buy-delivery-response.json`
+    `by_package[].missing_metrics`: was `string[]`. Now
+    `[{scope, metric_id, vendor?}]`, symmetric with `committed_metrics`
+    minus the timestamp (the audit channel doesn't need to carry the
+    commitment time; it filters by it).
+  - `missing_metrics` reconciliation rule: filters `committed_metrics`
+    to entries where `committed_at < reporting_period.end`, then flags
+    any not populated in the report. A metric committed mid-flight is
+    audited only from its commitment timestamp forward — matches the
+    IAB Open Measurement §4.3 precedent for accountability boundaries
+    when measurement starts mid-flight.
+
+  **Measurement-standard qualifier on standard entries.** Standard-scope
+  entries on `committed_metrics` and `missing_metrics` MAY carry an
+  optional `qualifier` object disambiguating metrics whose definition
+  varies by measurement standard. v1 defines a single qualifier key —
+  `viewability_standard` (`mrc` | `groupm`) — required when the seller
+  commits to a specific viewability standard for any of
+  `viewable_impressions`, `viewable_rate`, `measurable_impressions`.
+  Without it the contract is ambiguous (MRC and GroupM are materially
+  different thresholds and not comparable, see
+  `viewability-standard.json`) and reconciliation falls back to whatever
+  `viewability.standard` the delivery report happens to carry. Symmetric
+  on `missing_metrics`: a buyer expecting MRC viewability flags a
+  GroupM-only delivery report as missing the MRC commitment. The
+  qualifier object is closed (`additionalProperties: false`) so future
+  qualifiers — completion threshold, reach unit — get added explicitly
+  in subsequent minors rather than via free-form keys. Emerged from a
+  field discussion where a partner proposed an `ext`-level viewability
+  rollup at root `aggregated_totals`; the right place to handle
+  standard-disambiguation is the contract entry, not the aggregate.
+
+  **Vendor metric accountability scope.** PR #3492 deliberately scoped
+  vendor metrics as advisory in v1 ("buyers verify out-of-band via
+  `measurable_impressions` coverage"). With this PR, the
+  advisory-vs-accountable distinction moves to the contract layer
+  rather than the metric scope: any metric (standard or vendor) that
+  appears in `committed_metrics` is accountable. Sellers who can't
+  credibly attest to a vendor metric SHOULD NOT stamp it; absence keeps
+  that metric advisory and reconciliation falls back to coverage plus
+  out-of-band verification.
+
+  **Closes/supersedes.**
+
+  - Closes #3518 (mid-flight amendments — every entry has its own
+    `committed_at`, so amendments are just new entries; no separate
+    `additional_committed_metrics` array needed)
+  - Closes #3519 (vendor-metric audit symmetry — vendor entries live in
+    the unified `missing_metrics` array; no separate
+    `missing_vendor_metrics` field needed)
+  - Supersedes the parallel-array design from #3510. The `string[]`
+    shape introduced there merged hours before this PR and had zero GA
+    adopters; the breaking change is taking advantage of the open window
+    to land the cleaner final shape before adoption hardens.
+
+  **Wired in.**
+
+  - `core/package.json`: reshape `committed_metrics`, delete
+    `committed_vendor_metrics`.
+  - `media-buy/get-media-buy-delivery-response.json`: reshape
+    `missing_metrics` and update the description to declare the
+    reconciliation rule (`committed_at < reporting_period.end`).
+  - `enums/metric-scope.json`: new shared discriminator.
+  - `docs/media-buy/task-reference/create_media_buy.mdx`: rewrite the
+    "Reporting contract on confirmed packages" section with a worked
+    example showing day-1 + mid-flight entries and the
+    `qualifier.viewability_standard` on viewability metrics.
+  - `docs/media-buy/task-reference/get_media_buy_delivery.mdx`: update
+    `missing_metrics` bullet with the discriminated-shape example
+    and the qualifier-symmetric reconciliation note.
+  - `docs/media-buy/media-buys/optimization-reporting.mdx`: update the
+    Vendor-Defined Metrics section to reflect that the
+    advisory-vs-accountable distinction now lives at the contract layer
+    (any committed metric is accountable, regardless of scope).
+
+  **Backwards compatibility.** Both `committed_metrics` and
+  `missing_metrics` are optional. The fields landed in #3472 and #3510
+  hours before this PR with `string[]` shape; that shape is now
+  replaced with a discriminated object array. Adopters who jumped on
+  the `string[]` shape immediately need to update; this is judged
+  acceptable given the field's optional status, the absence of any GA
+  implementations, and the meaningful improvement in the final
+  conceptual model.
+
+  **WG review.** This PR involves a v1.x scope shift on vendor-metric
+  accountability and a breaking reshape of two newly-merged optional
+  fields. Worth WG visibility before merge.
+
+  Refs #3518, #3519. Builds on #3472, #3492, #3510.
+
+- f6af651: spec(url-asset): add SHOULD on `url_type`, role-based fallback, and mechanism-vs-purpose clarification (#2986 step 2)
+
+  `url_type` was optional with no fallback rule, so a conformant URL asset that omitted it left receivers guessing — buyers would either pick a default mechanism (with bad blast-radius if a clickthrough fired as a pixel) or refuse to render. Two parallel vocabularies (`url-asset-type` mechanism: 3 values; `url-asset-requirements.role` purpose: 6 values) compounded the confusion because the docs treated them as the same thing.
+
+  This change:
+
+  - Adds a top-level description on `url-asset` stating senders SHOULD include `url_type` on every URL asset, and defining the receiver fallback: when `url_type` is absent, receivers SHOULD fall back to the format's `url-asset-requirements.role` (clickthrough/landing_page → `clickthrough` mechanism; \*\_tracker roles → `tracker_pixel`); when neither is present, receivers MAY reject rather than guess.
+  - Updates the `url_type` property description to frame it explicitly as the receiver's invocation mechanism, and points at the role fallback for senders that omit it.
+  - Updates `url-asset-requirements.role` description to call out the mechanism-vs-purpose distinction (a `click_tracker` slot validly accepts a `tracker_pixel` URL).
+  - Rewrites `docs/creative/asset-types.mdx` URL Asset section, replacing the old "you only need to supply the `url` value" guidance and the incorrect enum list (`impression_tracker`/`video_tracker`/`landing_page` — those were the requirement-side `role` values, not `url_type` values) with the actual `clickthrough`/`tracker_pixel`/`tracker_script` enum, the SHOULD note, and the role fallback table.
+
+  Wire format unchanged. Existing senders that already include `url_type` are unaffected. Senders that omit `url_type` continue to validate but now have explicit receiver semantics; in 4.0 we plan to make `url_type` required (separate change). Closes step 2 of the rollout proposed on adcp#2986.
+
+- b4471ce: Add `vast_tracker` and `daast_tracker` asset types for decomposed VAST/DAAST `<TrackingEvents>` URLs. Creative agents can now emit per-event tracker URLs (start, quartiles, complete, etc.) as a discriminated-union alternative to a complete VAST tag; the sales agent assembles them into the VAST `<TrackingEvents>` block at serve time. Adds normative creative/sales boundary: wrapper ownership belongs to the sales agent, and the `<Impression>` URL stays on `url` asset with `url_type: "tracker_pixel"` (not `vast_tracker` with `vast_event: "impression"`).
+
+  **Tracker asset constraints (from authoritative spec):**
+
+  - `offset` pattern aligns with the VAST 4.2 XSD `Tracking@offset` constraint (`vast_4.2.xsd` line 146): `HH:MM:SS[.mmm]` with two-digit hours and minutes/seconds 00–59, or an integer percentage 0–100 suffixed with `%`. Negative offsets are not permitted — the VAST XSD pattern has no leading-minus branch.
+  - A JSON Schema `if/then` requires `offset` whenever `vast_event` / `daast_event` is `progress` (mirrors the XSD documentation: "Must be present for progress event").
+  - `vast_event` / `daast_event` exclude both VAST/DAAST element-children that don't live under `<TrackingEvents>` (`impression`, `clickTracking`, `customClick`, `error`) and `<ViewableImpression>`-element children (`viewable`, `notViewable`, `viewUndetermined`, `measurableImpression`, `viewableImpression`).
+  - Each tracker carries a `target` field (`linear` | `non_linear` | `companion` for VAST; `linear` | `companion` for DAAST, since DAAST has no `<NonLinearAds>` element) so the sales agent places the tracker under the correct `<TrackingEvents>` parent during XML assembly.
+
+  **Tracking-event enum corrections (corrective alignment to spec):**
+
+  - VAST: add the five VAST 4.2 events that were missing from `vast-tracking-event.json` (`acceptInvitation`, `adExpand`, `adCollapse`, `minimize`, `overlayViewDuration` — all in the XSD enumeration). Drop `notUsed`, which was incorrectly inherited from earlier draft work and is not in the VAST 4.2 XSD `Tracking@event` enumeration. `fullscreen` / `exitFullscreen` are kept and labeled as VAST 2.x / 3.x compat.
+  - DAAST: add `rewind` (DAAST 1.1 §3.2.1.7 lists it explicitly). Drop `loaded`, which is not in DAAST 1.1 §3.2.1.7. `progress` is retained per DAAST 1.1 §3.2.4.3.
+
+  These enum corrections are nominally breaking for the existing `tracking_events` field on the `vast` / `daast` asset types, but the dropped values were never spec-correct (`notUsed` is not in the VAST 4.2 XSD; `loaded` is not in DAAST 1.1 §3.2.1.7) — fixing them up before the new tracker assets reference these enums avoids carrying the inconsistency forward.
+
+- 1431b6e: Add vendor-defined metric extensions — a structured pointer surface for
+  proprietary measurement metrics (attention scores, emissions per impression,
+  panel-based demographics, brand-lift surveys, in-flight attention panels)
+  that don't belong in the closed `available-metric.json` enum. Resolves the
+  closed/open enum question raised in #3460 with a structured surface instead
+  of opening the standard vocabulary to free-form strings.
+
+  **Why a parallel surface, not opening the enum.** Opening the closed enum
+  to free-form strings (e.g., `x_*` prefixed) would solve the asymmetry with
+  `delivery-metrics.json`'s `additionalProperties: true` posture but defeats
+  discovery: a buyer asking "I need attention measurement" can't query a
+  flat string namespace where every vendor uses a different name. A
+  structured extension gives the buyer a queryable axis — `vendor` (BrandRef)
+  — with `metric_id` as a second pin once vendors converge.
+
+  **Why the surface is intentionally thin.** Per-product extensions carry
+  only what the seller can credibly attest to: "I support this vendor's
+  metric." Everything else — category, methodology, standard alignment,
+  human-readable documentation, agent capabilities — is a property of the
+  vendor's metric definition, published once at the vendor's `brand.json`
+  `agents[type='measurement']` and queried out-of-band. Re-asserting that
+  metadata on every seller's extension is duplication that drifts.
+
+  **Schemas added.**
+
+  - `core/vendor-metric-id.json`: shared identifier schema (analogous to
+    `core/brand-id.json`) — lowercase pattern, length bounds, namespaced
+    semantics. Reused by the declaration site, the value site, and the
+    filter site.
+  - `core/vendor-metric-value.json`: the reported value
+    `{ vendor, metric_id, value, unit?, measurable_impressions?, breakdown? }`.
+    `measurable_impressions` is the coverage denominator (vendor measurement
+    is rarely 100% — vendors only score impressions where their SDK fires
+    or their panel matches). Absence means coverage is unspecified; do NOT
+    compute a coverage rate or assume full coverage when absent. The
+    `breakdown` slot is the only escape hatch for structured payloads
+    beyond a single scalar (panel demographic breakouts, co-view ratios,
+    incremental decompositions); the rest of the envelope is closed
+    (`additionalProperties: false` on the value object). This pattern
+    parallels the existing `viewability.measurable_impressions` field.
+
+  **Wired in.**
+
+  - `core/reporting-capabilities.json`: new `vendor_metrics` array (parallel
+    to `available_metrics`). Semantic uniqueness key is
+    `(vendor.domain, vendor.brand_id, metric_id)`; sellers MUST NOT declare
+    the same vendor metric twice. JSON Schema `uniqueItems` is not used
+    because BrandRef carries optional fields whose absence/presence would
+    defeat deep-equal — uniqueness is enforced at build/validation time on
+    the semantic key.
+  - `core/product-filters.json`: new `required_vendor_metrics` filter — each
+    entry pins `vendor` and/or `metric_id`. Cross-vendor discovery (e.g.,
+    "any attention measurement") is the buyer agent's responsibility: the
+    agent resolves which vendors offer a category via the vendors'
+    `brand.json` records, then enumerates them as filter entries. Same
+    filter-not-fail convention as the other `required_*` filters.
+  - `core/delivery-metrics.json`: new `vendor_metric_values` array — emitted
+    alongside standard scalars on every level that uses delivery-metrics
+    (totals, by_package, by_creative, by_audience, etc.). One row per
+    `(vendor.domain, vendor.brand_id, metric_id)` per reporting period.
+    The parent `additionalProperties: true` is preserved so existing
+    free-form vendor emissions remain conformant during migration.
+  - `docs/media-buy/task-reference/get_products.mdx`: new filter row.
+  - `docs/media-buy/task-reference/get_media_buy_delivery.mdx`: new
+    `vendor_metric_values` bullet under per-package fields.
+  - `docs/media-buy/media-buys/optimization-reporting.mdx`: new
+    Vendor-Defined Metrics section covering declaration, the brand.json
+    discovery anchor for vendor-side metadata, the filter shape and
+    cross-vendor discovery responsibility, the value emission shape with
+    the coverage denominator, the standards-driven promotion path, and the
+    v1 accountability scope.
+
+  **v1 accountability scope.** Standard `available_metrics` are subject to
+  the `missing_metrics` contract from #3472. Vendor metrics are advisory in
+  v1 — buyers verify out-of-band via `measurable_impressions` coverage and
+  direct calls to the vendor's measurement agent. The asymmetry reflects
+  what the seller can credibly attest to: SSPs typically don't have
+  proprietary measurement numbers in their delivery pipeline; those flow
+  from the vendor's own infrastructure.
+
+  **Promotion path.** When the industry converges on a metric via a
+  published standard, the spec adds it to the closed `available-metric.json`
+  enum and the vendor extensions become historical aliases. Anchored on
+  standards-body publication, not vendor-count thresholds.
+
+  **Backwards compatibility.** All additions are optional. Sellers without
+  vendor metrics see no change. The closed `available-metric.json` enum is
+  unchanged. `additionalProperties: true` is preserved on
+  `delivery-metrics.json` so existing free-form vendor emissions remain
+  conformant; the structured `vendor_metric_values` array is the
+  recommended path going forward.
+
+  Refs #3460. Closes the closed/open enum question.
+
+- fb01678: Add `kind: "vendor_metric"` optimization goal — end-to-end buyer→seller→vendor binding for vendor-attested measurement (attention, brand lift, emissions, retail-media partner metrics). Closes #4644.
+
+  **The problem.** The `metric` kind's enum had `attention_seconds` and `attention_score` as if they were seller-native metrics — but DoubleVerify, IAS, Adelaide, TVision, and Lumen each define attention differently with no MRC-or-equivalent shared standard. A buyer setting `{ metric: "attention_seconds" }` was asking a meaningless question — _whose_ attention model? The seller had to guess, and delivery reconciliation against `vendor_metric_values[]` (which IS vendor-keyed) couldn't close the loop.
+
+  **The fix — three additions that mirror existing patterns:**
+
+  1. **`kind: "vendor_metric"` on `optimization-goal.json`** — third oneOf branch, structurally parallel to the existing `event` kind (which binds buyer-attested conversion events). Shape:
+
+     ```json
+     {
+       "kind": "vendor_metric",
+       "vendor": { "domain": "adelaidemetrics.com" },
+       "metric_id": "attention_score",
+       "target": { "kind": "threshold_rate", "value": 70 },
+       "priority": 1
+     }
+     ```
+
+     `vendor` is the same BrandRef shape used on `vendor_metric_values.vendor`, `reporting_capabilities.vendor_metrics[].vendor`, and `performance_standards.vendor` — symmetric across discovery, capability, commitment, optimization, and reporting surfaces. `metric_id` is the same `vendor-metric-id` reference used on the reporting side. Targets are `cost_per` and `threshold_rate` (no `maximize_value` — that's monetary-only).
+
+  2. **New `core/vendor-metric-optimization.json` capability schema** — product-level declaration of which `(vendor, metric_id)` pairs the product's bidding stack can steer toward, with `supported_targets` per pair. Referenced from `product.json` alongside `metric_optimization` and `reporting_capabilities`. Per-product, not per-seller, because measurement integrations vary by inventory (premium CTV may have DV attention integrated; remnant display won't).
+
+  3. **Three-precondition rejection rule.** Sellers MUST reject `vendor_metric` goals failing any of:
+
+     - **Discovery** — `metric_id` is in the vendor's published `measurement.metrics[]` catalog.
+     - **Capability** — `(vendor, metric_id)` is in the product's `vendor_metric_optimization.supported_metrics[]`, and `target.kind` is in the matching entry's `supported_targets`.
+     - **Reporting coherence** — the package's `committed_metrics[]` includes a matching `{ scope: "vendor", vendor, metric_id }`. **Optimization without committed reporting is unverifiable** — the buyer can't grade the seller against a goal whose value isn't contractually reported. This precondition is what makes vendor-attested optimization meaningful at the wire level.
+
+  **The deprecation.** `attention_seconds` and `attention_score` remain in the `metric` enum on `optimization-goal.json` and on `product.json` `metric_optimization.supported_metrics` for backwards compatibility this minor, marked **deprecated** in their descriptions. Slated for removal at the next major. Sellers MAY reject the deprecated values with `TERMS_REJECTED` and a pointer to the `vendor_metric` kind. Same deprecation pattern used elsewhere (e.g., `delivery_measurement.provider` → `vendors[]`).
+
+  **What this unblocks.** The same `vendor_metric` shape generalizes to:
+
+  - Panel-based brand lift (Kantar, Upwave, Cint)
+  - Emissions optimization (Scope3, Good-Loop)
+  - Retail-media partner metrics (Amazon, Walmart Connect, Criteo)
+  - Any future vendor-attested measurement that adopters want as an optimization target
+
+  **Symmetry summary** — same `(vendor, metric_id)` key across every surface:
+
+  | Surface                   | Field                                                          | What it asserts                                             |
+  | ------------------------- | -------------------------------------------------------------- | ----------------------------------------------------------- |
+  | Discovery                 | Vendor's `get_adcp_capabilities.measurement.metrics[]`         | "This metric exists in my catalog"                          |
+  | Capability — reporting    | Product's `reporting_capabilities.vendor_metrics`              | "This product can report this vendor metric"                |
+  | Capability — optimization | Product's `vendor_metric_optimization.supported_metrics` (new) | "This product's bidder can steer toward this vendor metric" |
+  | Commitment                | Package's `committed_metrics` (scope: vendor)                  | "I commit to reporting this for this package"               |
+  | Optimization              | Package's `optimization_goals` (kind: vendor_metric) (new)     | "Steer delivery toward this for this package"               |
+  | Accountability            | Package's `performance_standards.vendor`                       | "I commit to a threshold on this metric"                    |
+  | Delivery — value          | `vendor_metric_values`                                         | "Here's what was measured"                                  |
+  | Delivery — missing        | `missing_metrics` (scope: vendor)                              | "I committed but couldn't deliver"                          |
+
+  **Backwards compatibility.** Additive — new schema, new oneOf branch, new optional product field, deprecated-but-still-valid enum values. Existing 3.x agents continue to validate. Buyers adopting `vendor_metric` need the matching seller-side capability + commitment in place; the three-precondition rule prevents silent acceptance of orphaned goals.
+
+  **Doc updates.** New `kind: vendor_metric` section in `docs/media-buy/conversion-tracking/index.mdx` (alongside `kind: event` and `kind: metric`); Target Kinds and Choosing a Strategy tables updated; migration doc reflects deprecation routing.
+
+  Opened as draft for a 7-day WG comment window before merge — measurement vendors (DV/IAS/Adelaide/Kantar/Scope3) invited to raise extension needs (e.g., `qualifier` slots for vendor sub-models) while the shape is still flexible.
+
+  Closes #4644.
+
+- d3351cc: Brand protocol gains `verify_brand_claim` — a unified brand-agent task that lets partners ask the brand authoritatively whether a specific claim about its identity is true. One tool, four claim types discriminated by `claim_type`:
+
+  - `subsidiary` — "Is this brand a subsidiary of yours?" (house-side)
+  - `parent` — "Is this brand your parent house?" (leaf-side mirror, lets mutual assertion complete at the agent layer)
+  - `property` — "Is this site / app / property one of yours?"
+  - `trademark` — "Is this trademark yours?"
+
+  The shared `VerificationStatus` enum (`owned`, `pending_review`, `transferring`, `disputed`, `not_ours`, `licensed_in`, `licensed_out`, `unknown`) captures the rich state surface crawl-based mutual-assertion can't express. Per-claim-type `details` field carries the typed response payload. Public/authorized tier split mirrors `get_brand_identity`.
+
+  **Trust model is asymmetric by direction.** Signed rejections (`disputed` / `not_ours`) win unilaterally — a brand has standing to refuse association without reciprocation. Signed assertions (`owned` / `pending_review` / `transferring` / `licensed_*`) do NOT bypass mutual assertion — the reciprocating side must still confirm. When both sides have brand-agents, mutual assertion completes via two signed agent calls (subsidiary + parent claim types) without requiring a static-file crawl. Closes the malicious-house scenario: a brand can't unilaterally claim subsidiaries it doesn't own.
+
+  **Cross-protocol Conformance addition to `brand.json`:** when a house publishes a brand-agent advertising `verify_brand_claim` with the relevant claim type, consumers SHOULD prefer the agent's signed response over crawl-based inference. The crawl path remains the fallback when the agent is unreachable or returns `unknown`. The email-notification SHOULD from PR #4505 continues to apply for houses without a brand-agent.
+
+  **Schema additions:**
+
+  - `brand/verification-status.json` — shared status enum
+  - `brand/verify-brand-claim-request.json` — schema-level `discriminator: { propertyName: "claim_type" }` with four per-claim-type variants
+  - `brand/verify-brand-claim-response.json` — `claim_type` echoed, `status` from the shared enum, per-claim-type `details` object
+
+  **No changes to `brand.json` itself.** Additive — every existing publisher and every existing brand-agent continues to work unchanged. The single-tool design preserves AdCP's tool-count economy: new claim types (e.g., licensed_from, endorsement) are payload-discriminator additions, not new tools.
+
+  Standing licensed relationships as a static brand.json publishing surface (parallel to `brand_refs[]` for ownership) remain out of scope and are tracked as a separate design alongside the rights-protocol team. `verify_brand_claim` exposes the licensed states via the brand-agent's internal records; the static-file substrate that backs them is a future RFC.
+
+- e22385c: Brand protocol gains `verify_brand_claims` — the bulk variant of `verify_brand_claim`. Same four claim types (`subsidiary`, `parent`, `property`, `trademark`), same per-claim semantics, one MCP round-trip and one rate-limit slot for up to 100 claims. Use when a caller (crawler refreshing a brand portfolio, creative-clearance pipeline batch, inventory-onboarding scan) needs to verify many claims against one brand-agent and per-call overhead dominates.
+
+  **Sibling tool, not a mode flag.** `verify_brand_claim` stays as-is for one-off verifications; `verify_brand_claims` is the dedicated bulk surface. Cleaner schemas (no single-vs-bulk discriminator inside one tool), cleaner capability advertisement (each tool is advertised independently in `supported_tasks`), cleaner error semantics (per-result errors don't mix with single-target failures).
+
+  **Order is preserved.** Agents MUST return `results[]` in the same order as the request's `claims[]` (positional zip-by-index). Callers pass a position-indexed batch and consume results by index.
+
+  **Partial-failure semantics.** Per-claim failures (`UNSUPPORTED_CLAIM_TYPE` for one item, `AMBIGUOUS_MATCH` on one trademark query) ride on a per-result `error` field and do NOT fail the batch. Top-level `errors[]` is reserved for batch-level failures (auth, rate-limit, malformed request, over-cap claim count) — when set, `results` is absent. The two are mutually exclusive at the wire.
+
+  **Caching.** Top-level `Cache-Control: max-age` represents the lowest-common max-age across the batch. Per-result staleness varies by status; callers needing finer cache control should split batches by expected volatility or re-verify volatile claims individually.
+
+  **Rate-limiting.** A bulk call consumes one rate-limit slot per call, not per result. A batch of 100 hits the per-`{caller, query-target}` limit once. Agents SHOULD size bulk limits in calls/window when bulk is advertised.
+
+  **Trust model unchanged and unshortened.** Mutual assertion still requires calling both sides — a `subsidiary` result returning `owned` inside a bulk batch still requires a separate `parent` call against the leaf-side agent. Bulk is round-trip economy, not a trust-model shortcut.
+
+  **Schema additions:**
+
+  - `brand/verify-brand-claims-request.json` — `claims[]` array with the per-item discriminator on `claim_type`. Max batch size 100; agents MAY enforce lower.
+  - `brand/verify-brand-claims-response.json` — success arm carries `results[]` aligned to the request; per-result success mirrors `verify-brand-claim-response.json` success arm, per-result error carries an `error` field. Error arm carries batch-level `errors[]`.
+
+  **No changes to `verify_brand_claim`.** Single-target tool ships unchanged; the bulk variant is purely additive. Capability advertisement is per-tool — agents MAY ship one, the other, or both. A `supported_claim_types` declaration applies to both tools when both are advertised.
+
+- 6eadf06: spec(versioning): release-precision protocol version negotiation via `adcp_version` envelope field
+
+  Adds `adcp_version` (release-precision semver string, e.g. `"3.0"`, `"3.1"`, `"3.1-beta"`) as a top-level field on every request and response. Buyers send their release pin; sellers echo the release they actually served — never the seller's own latest release. Augments the existing `adcp_major_version` (integer) with finer precision and adds response-side echo, which the spec lacked.
+
+  Composed once via `allOf $ref` to the new `core/version-envelope.json` schema (single source of truth across all 127 task schemas — no inline duplication).
+
+  Capabilities response gains `adcp.supported_versions` (release strings, authoritative for negotiation) and `adcp.build_version` (full semver build identifier with optional pre-release and build-metadata per semver §9–§10, advisory only). `VERSION_UNSUPPORTED` error gets a standardized `error.data` shape via the new `error-details/version-unsupported.json` schema; `supported_versions` is required.
+
+  Migration: spec stays SHOULD on both sides through all of 3.x (consistent with the 3.x stability guarantee that fields don't graduate optional → required within a major). The compliance grader carries the adoption pressure: advisory at 3.1, blocking failure at 3.2 for sellers that don't echo `adcp_version` or don't emit `supported_versions` on capabilities. 4.0 promotes the spec to MUST and removes `adcp_major_version`, `adcp.major_versions`, and `extensions.adcp.adcp_version`. Through 3.x, buyers SHOULD dual-emit both `adcp_version` and `adcp_major_version` so legacy 3.x sellers keep negotiating; when the two disagree at the major level the server MUST return `VERSION_UNSUPPORTED`.
+
+  Fully additive on the wire (existing servers ignore `adcp_version` via `additionalProperties: true`). RFC: `specs/version-negotiation.md`.
+
+  **One scoped behavior change in 17 request schemas:** the `allOf $ref` envelope-composition pattern requires permissive `additionalProperties` at root (draft-07 doesn't bypass parent strict-mode through `allOf`). 17 request schemas under `collection/`, `governance/`, `property/`, and `tmp/` previously declared `additionalProperties: false`; this PR flips them to `true` so the envelope's fields are accepted. Strict request validation returns at draft 2019-09 via `unevaluatedProperties: false` (tracked in #3534). The new lint at `tests/lint-version-envelope.test.cjs` enforces the invariant going forward.
+
+- e9a79a0: Migrate prose required-when / cross-field rules to the `x-adcp-validation` extension across `get_adcp_capabilities` (closes #3827). Five fields gain machine-readable normative constraints that the storyboard runner and SDK validators can now enforce programmatically; previously these rules lived only in description prose.
+
+  **Fields migrated:**
+
+  - `request_signing.required_for` — `subset_of: "request_signing.supported_for"` (an operation can't be required without being supported)
+  - `request_signing.warn_for` — `disjoint_with: "request_signing.required_for"` plus `subset_of: "request_signing.supported_for"` (mutually exclusive with required_for; both must be subsets of supported)
+  - `webhook_signing.supported` — `verifier_constraints.must_equal_when: { value: true, any_of: [...] }` keyed on `media_buy.reporting_delivery_methods` including `webhook` or `media_buy.content_standards.supports_webhook_delivery: true` (closes a downgrade vector — emitting state-changing webhooks unsigned)
+  - `identity.key_origins` — `verifier_constraints.purpose_anchoring` mapping each purpose to the signing posture that must be declared elsewhere on the response (e.g., `request_signing` purpose requires non-empty `request_signing.supported_for`/`required_for`)
+
+  **Sub-key vocabulary extended** in `docs/reference/schema-extensions.mdx`:
+
+  - `forbidden_when` (inverse of `required_when`)
+  - `disjoint_with` (item-level mutual exclusion across array fields)
+  - `subset_of` (item-level subset constraint across array fields)
+
+  Codegen consumers and JSON Schema validators ignore `x-` keys, so the wire format is unchanged. Storyboard runners that don't yet recognize a sub-key MUST skip it and emit an "unrecognized validation rule" warning per the existing convention.
+
+  **Excluded from migration (already enforced natively):**
+
+  - `adcp.idempotency` — the discriminated `oneOf` already requires `replay_ttl_seconds` in the supported branch and forbids it in the unsupported branch.
+  - `webhook_signing.algorithms` — the `enum` on each item already enforces the allowlist.
+
+  Backwards compatibility: strictly additive on the wire. Verifiers that ignore `x-adcp-validation` continue to work; the existing prose descriptions still document the rules. Storyboard runners gain enforceable assertions for invariants that were previously prose-only.
+
+### Patch Changes
+
+- 5a73382: Fix: CSRF middleware now exempts the per-tenant training-agent MCP route shape (`/<tenant>/mcp[-strict[-required|-forbidden]]`). Without this, requests to those routes — mounted at root via host-based dispatch on `test-agent.adcontextprotocol.org` — returned 403 `csrf_token_mismatch` before reaching the verifier, even for unsigned negative vectors that should have surfaced `request_signature_required`. The existing path-based exemption list only matched the legacy single-URL shape (`/mcp-strict`) and the AAO mount prefix (`/api/training-agent/`), missing the per-tenant URLs introduced when the strict routes moved to `/<tenant>/mcp-strict`.
+
+  Pattern-matched on path shape rather than hostname because `req.hostname` is derived from `X-Forwarded-Host` under `trust proxy = 1`, which Fly's edge forwards as-received from the client. A hostname-based bypass would have let an attacker spoof `X-Forwarded-Host: test-agent.adcontextprotocol.org` on a cookie-authenticated route and skip CSRF. Path shape isn't client-spoofable.
+
+  Unblocks `adcp grade request-signing https://test-agent.adcontextprotocol.org/<tenant>/mcp-strict` against the live test agent. Closes adcp#2368.
+
+- d62358e: Document `generate` as a sibling of `path` on `context_outputs[]` entries in `storyboard-schema.yaml`. Mutual-exclusion with `path` (exactly one required). Supported generators: `uuid_v4` and `opaque_id` (both mint a UUID v4; the two names exist for spec-vs-implementation framing). Aligns the spec-side schema with the runner-side support shipped in adcp-client#1006. Closes #3216.
+- 68a9309: Harden brand-registry write path against adversarial parent claims (#3467). The brand-hierarchy auto-link path in `org-filters.ts` walks `brands.house_domain` and gates membership inheritance on `brand_manifest->'classification'->>'confidence' = 'high'`. Pre-fix, every community write surface (`save_brand` MCP tool, `editDiscoveredBrand`, `upsertDiscoveredBrand`) accepted both fields as opaque JSON, so an attacker could submit `house_domain = paying-target.example` plus `brand_manifest = { classification: { confidence: 'high' } }`, then sign in from `@attacker.example` to inherit a WorkOS membership in the paying target. Three bounded fixes at the DB layer in `brand-db.ts`: (1) `classification.*` is stripped from any caller-supplied `brand_manifest` and routed exclusively through a new typed `UpsertDiscoveredBrandInput.classification` field that only the brand-classifier service writes; (2) `house_domain` is canonicalized and validated on every write (rejects control characters, malformed shapes, and self-references); (3) edits preserve the prior trusted `classification` block so a refresh-logos edit doesn't silently drop the classifier's verdict. Regression test in `server/tests/unit/brand-db-house-domain-validation.test.ts` exercises the hostile payload against all three write methods.
+- d844dd0: Disable vitest `fileParallelism` for the server suite. The module-level `pool` singleton in `db/index.ts` is shared across tests in a worker — running files in parallel let one file's `afterAll(closeDatabase)` null the pool while a sibling was mid-query, producing "Database not initialized" 500s that looked like transient Anthropic flakes. Closes #3695.
+- e22f19a: Security: handle WorkOS `user.deleted` for primary-bound users (#3718).
+
+  When a WorkOS user that is the primary credential on a multi-credential
+  identity was deleted (operator action, account closure, or GDPR/CCPA erasure
+  webhook), the CASCADE on `identity_workos_users.workos_user_id` dropped the
+  binding and left the identity with zero primaries. `attachIdentityId` then
+  resolved `primary_workos_user_id` to NULL, skipped the id-swap, and the
+  surviving secondary signed in to an empty workspace — a denial-of-service
+  against any non-primary user, reachable end-user-initiated via GDPR/CCPA.
+
+  The `user.deleted` handler now promotes the longest-bound surviving secondary
+  to primary in a single transaction before the CASCADE fires, mirroring the
+  `findSuccessorForPromotion` pattern already used by `deleteMembership`. The
+  handler also invalidates the session/JWT cache for both the deleted user and
+  the promoted successor to close the 60-second window where a cached id-swap
+  could still route reads to the dead binding. Promotion failures emit
+  `logger.warn` (auto-routed to `#admin-errors`) plus an explicit
+  `notifySystemError` ops alert, then return 200 so WorkOS doesn't retry-storm
+  the webhook; the identity is left in a recoverable state for an admin to
+  repair.
+
+- fd764a2: Cap response body size on AAO discovery fetches. `@adcp/sdk` now ships native `transport.maxResponseBytes` support (mid-stream abort with `ResponseTooLargeError`), so we pass it to the three `AdCPClient` constructors in `capabilities.ts`: 4 MB for `discoverMCPTools` / `discoverA2ATools` (legitimate large agents reach ~2 MB with 500 tools) and 1 MB for `fetchMeasurementCapabilities`. Closes #3731.
+
+  Known limitation: `getAgentInfo` / `mcpClient.listTools()` in the SDK do not yet route through the size-limit wrapper, so the 4 MB cap on the discovery constructors is dormant until the SDK wraps that path. Tracking upstream at adcontextprotocol/adcp-client#1799.
+
+- d7d105a: Compare `ADMIN_API_KEY` with `crypto.timingSafeEqual` instead of `===`. Length-mismatch path runs a same-length dummy compare to keep total work constant. `Buffer.from(..., 'latin1')` makes the ASCII-only assumption on the key explicit. Closes #4209.
+- 9e4378c: Server: fire badge issuance on owner-driven compliance runs.
+
+  The per-version badge fan-out (membership-org resolution + `processAgentBadges` loop across `SUPPORTED_BADGE_VERSIONS`) is extracted into a shared `runBadgeFanOut()` helper in `services/badge-issuance.ts`, and the two owner-driven paths now call it immediately after `recordComplianceRun`:
+
+  - `evaluate_agent_quality` (member-tools) — full comply runs from an agent owner.
+  - `POST /api/registry/agents/:url/storyboard/:storyboardId/run` — single-storyboard re-runs from the dashboard.
+
+  The helper reads the latest per-storyboard state from `agent_storyboard_status` (rather than trusting the run's own inputs), so a single-storyboard owner re-run doesn't degrade badges for storyboards it didn't touch.
+
+  Owner-facing impact: an owner who fixes a compliance issue and re-runs sees the badge update on the next page load instead of waiting up to a heartbeat cycle. Heartbeat behavior is unchanged — it still emits the verification-change Slack notification; owner paths skip the notify because the result is already delivered in chat / HTTP response.
+
+  Closes #4376.
+
+- 168b71d: Fix misleading "Professional tier or higher" copy across the public-listing UX. The code accepts four API-access tiers (Professional, Builder, Member, Leader), but error messages, dashboard tooltips, Addie's behavior rules, OpenAPI schema descriptions, and docs all said "Professional tier or higher" — readable as "Professional and tiers more expensive than it" rather than the intended "any paid tier". Addie repeatedly told Builder customers to upgrade to Professional, which is both wrong and a lower-priced tier. Replaces the phrase with explicit tier lists ("Professional, Builder, Member, or Leader" or "paying AAO members") across 11 surfaces. No behavior change.
+- a9e292c: Add `server/src/scripts/audit-brand-domain-www-mismatch.ts` — dry-run audit identifying orgs whose past `brand_revisions` were written to a different brand domain than their current `organization_domains.is_primary=true` row (most commonly `www.<domain>` vs `<domain>`). Surfaces the blast radius for issue #4448 (Stage 2 #4159 drift), which manifests as publish-path manifest updates landing on a brand row the user has not previously curated. Read-only; no schema changes; feeds a follow-up backfill decision.
+- a4bb6fd: Fix `syncOrganizationDomains` (WorkOS `organization.updated` webhook) so `organizations.email_domain` is sourced from `organization_domains.is_primary=true` rather than `org.domains[0]`. WorkOS's domain-array order is not stable — orgs with a verified root + a `failed` www variant could have WorkOS list www first, overwriting `email_domain` to the wrong value on every webhook fire even though our table's `is_primary` row was correct. Scope3 hit this in prod: `email_domain` had drifted to `www.scope3.com` while `is_primary=true` was on `scope3.com`, causing downstream lookups like `brand-enrichment.ts`'s `WHERE email_domain = $1` to miss the org row entirely. Adds `server/src/scripts/sync-email-domain-from-is-primary.ts` (dry-run + `--apply`) to clear the pre-fix backlog and an integration test pinning the new behavior.
+- 0078057: `sync-email-domain-from-is-primary.ts` now classifies drift into three buckets (`null`, `www_drift`, `mismatched`) and only applies the `null` class by default. `www_drift` (the Scope3 class) is opt-in via `--include-www-drift`. `mismatched` is the subsidiary/M&A class (e.g. `linkedin.com` vs `microsoft.com`) and is never auto-fixed — those cases are surfaced for human review and are better modeled via `brands.house_domain` + `brand_domain_aliases` than by overwriting `email_domain`. Applied to prod 2026-05-12: 7 null cases backfilled.
+- a9e292c: Add `server/src/scripts/reconcile-brand-domain-www-mismatch.ts` — one-shot reconciliation for the three orgs identified by the #4448 audit (Affinity Answers, BidMachine, Scope3). Per affected org, copies `brand_manifest.agents` from `www.<domain>` into `<domain>` (deduped on agent url), marks the www brand row `manifest_orphaned=true`, and inserts a `brand_domain_aliases` row routing `www.<domain>` → `<domain>` (Scope3 already has the alias and an empty www stub — only the orphan step runs there). Idempotent; dry-run by default; `--apply` to persist. Resolves the publish-path drift introduced when Stage 2 of #4159 (`5163d21425`) moved brand-domain authority to `organization_domains.is_primary` without backfilling orgs whose prior brand curation lived on the www variant.
+- c4b9ea8: Fix: XSS in the adagents.json builder when rendering a hostile remote `adagents.json` or agent card. Any admin who validated a domain whose `adagents.json` or A2A agent-card contained script tags / event handlers in `card_data.name`, `validation.errors[*]`, `validation.warnings[*]`, `agent_cards[*].errors`, `agent_url`, or `domain` would have executed attacker-controlled JS in the admin's session.
+
+  Reflections in `displayValidationResults()` and `displayAgentCardsResults()` now route every interpolated field through `escapeHtml()`, including the raw-data `<pre>` block (which previously emitted unescaped JSON, letting an attacker break out with `</pre><script>`).
+
+  Also retires the legacy quick-add creator path (`startCreating()` and `updateUIForCreateOrUpdate()`): the entry-point DOM IDs were already removed when the v3 builder landed, leaving the v2-shape-emitting handlers orphaned. The supported `startManaging()` flow is the only entry point. `resetCreator()` was updated to stop referencing the removed IDs.
+
+  Adds a jsdom-driven regression test that loads the static page, calls the two reflection helpers with hostile payloads (script tags, `<img onerror>`, `</pre>` break-out), and asserts no executable nodes land in the DOM and no global side-effect fires. Closes adcp#4468.
+
+- 04f59d2: Fix migration 476 (`refresh_denormalized_user_email`) which was failing on prod
+  deploy with a `idx_person_relationships_email_unique` collision. The naive
+  `UPDATE person_relationships SET email = users.email` collided when two
+  relationship rows would land on the same email — the symptom of two
+  `person_relationships` rows pointing to the same person, or a stale row that
+  should have been merged when `users.email` was reassigned. The migration now
+  skips rows whose target email is already held by a different
+  `person_relationships` row; the in-app read self-heal continues to surface the
+  right email at display time, and the residual duplicates are left for separate
+  dedup. Unblocks the `Deploy` workflow on `main`, which had been failing on
+  release_command since #4481 merged.
+- eb14837: Schema bundler: `x-adcp-hoist: true` opt-in marker for canonically shared object schemas. Spec authors set the directive on a source schema's root; the bundler moves the schema to a single root `$defs` entry, replaces every inline occurrence with `$ref`, and strips the directive from bundled output. Opt-in companion to the pure-enum auto-hoist (`hoistDuplicateInlineEnums`), addressing the complex-object case where structural identity ≠ semantic identity (e.g. `BriefAsset` and `VASTAsset` share fields today but represent different lifecycle concepts — auto-hoisting them would lock in coupling the source schemas don't express). No source schemas opt in here; per-type decisions ship in follow-ups. See [Schema Extensions reference](/docs/reference/schema-extensions#x-adcp-hoist) for the directive's contract.
+- 642634b: Membership dashboard: surface billing address and membership agreement as first-class actions, independent of the invoice-request flow. The address card writes through a new `PUT /api/organizations/:orgId/billing-address` endpoint; the agreement card reuses the existing `POST /api/organizations/:orgId/pending-agreement` write. Both cards are visible to non-subscriber company orgs so prospects can complete prerequisites before invoicing — previously the only path to enter either was inside the invoice modal, which required both to be set simultaneously.
+
+  `getPendingInvoices` now drops Stripe draft invoices with no line items or zero `amount_due` — abandoned subscription attempts left phantom $0 drafts that surfaced as "pending invoice" and confused users. `/dashboard/membership` now serves `dashboard-membership.html` directly (was 301-redirecting to `/organization#membership`, which has a summary but no invoice management). Closes #4564, #4565, #4573. Refs escalations #347, #348.
+
+- f2364d9: Make the `impairment.coherence` terminal-buy carve-out explicit for the health-iff rule. The original lifecycle.mdx text only said terminal-status buys "MAY remain unreported even when a referenced resource is offline" — addressing impairments-list staleness but not the `impairments[]` ↔ `health` biconditional. Read strictly, the biconditional bound every buy regardless of status, which a strict runner could fail on a `completed` buy that legitimately carries stale `health: "impaired"` with an empty `impairments[]`.
+
+  Aligns the spec with the runner pragma already in `@adcp/sdk` 7.6.0 ([adcp-client#1801](https://github.com/adcontextprotocol/adcp-client/pull/1801)): all three rules — forward, inverse, health-iff — relax on terminal-status buys. The runner grades them only against non-terminal buys; the spec text now says the same thing explicitly.
+
+  `lifecycle.mdx § Compliance § Out of scope` extended with the biconditional relaxation. `compliance-catalog.mdx` Cross-resource invariants row mirrors the wording.
+
+  Closes #4635.
+
+- 7db573c: fix(training-agent): validate event_source_id refs in create_media_buy + emit cost_per_acquisition in delivery
+
+  The training agent's `handleCreateMediaBuy` now rejects event-kind optimization goals whose `event_source_id` references were never registered via `sync_event_sources` (INVALID_REQUEST with `error.field` pointing at the offending JSONPath). Without this, the new `media_buy_seller/performance_buy_flow` storyboard scenario (#4642) silently passes phantom ids, defeating the anti-façade check.
+
+  `get_media_buy_delivery` totals now compute `cost_per_acquisition = spend / conversions` when both are positive, matching the delivery contract expected by the same scenario.
+
+- 04799b9: Certification: stop silent completion claims and misleading prereq prompts.
+
+  Two coupled fixes to the cert tool surface and Sage's prompt rule:
+
+  **`complete_certification_module` / `complete_certification_exam`** — every gate-failure return path now starts with a `NOT COMPLETED` sentinel and includes a learner-facing reframe keyed to the gate class (`time`, `evidence`, `state`, `score`). Pairs with a new rule in `addie/rules/constraints.md` that tells Sage to only treat the literal `Module {ID} completed!` / `# Congratulations! The learner passed the capstone!` lines as success, and forbids "complete" / "mastered" / "locked in" / etc. until she sees them. Fixes the failure mode where Sage announced "B2 complete" after the 5-min minimum-session gate had silently rejected her call (real-world example: escalation #341).
+
+  **`start_certification_module`** — `checkPrerequisites` now returns per-prereq status (`{ moduleId, status }[]`). When a missing prereq is `in_progress`, the template directs Sage to surface the open work and offer learner agency ("want to wrap that, or talk through where you're stuck?") instead of offering a placement assessment to skip it. The placement-assessment template is preserved for `not_started` prereqs.
+
+  Closes #4608 and #4647.
+
+- 4d4c9a0: Surface `rejection_reason` on `get-media-buys-response.json#/properties/media_buys/items` — the field existed on `core/media-buy.json` but wasn't typed on the response schema, same gap-class as `health` + `impairments[]` fixed in PR #4685.
+
+  Audit of `core/media-buy.json` against `get-media-buys-response.json` items completed: every other field on `core/media-buy.json` (media_buy_id, account, status, health, impairments, confirmed_at, cancellation, total_budget, packages, invoice_recipient, creative_deadline, revision, created_at, updated_at, ext) is already mirrored on the response items. After this patch, the response schema is complete with respect to the canonical media-buy fields.
+
+  Response-specific additions (currency, start_time, end_time, valid_actions, available_actions, history, augmented packages with delivery snapshots) remain — those are deliberately on the response and not on `core/media-buy.json`.
+
+  Closes #4687.
+
+- 1210435: Fix worker recovery gap on rolling deploys (#4723). PR #3374 added `auto_start_machines = true` + `min_machines_running = 1` to the worker `[[services]]` block, but per Fly docs those flags are only enforced via fly-proxy — and a `[[services]]` block without `[[services.ports]]` doesn't get fly-proxy routing. The settings were inert. If a rolling deploy left the worker `stopped` (flyctl does not always issue `MachineStart` after `MachineUpdate`), nothing brought it back automatically; the watchdog from PR #4358 observed the failure but couldn't recover. Today's incident at 04:31 UTC required a manual `fly machine start`.
+
+  The watchdog now actively recovers: on probe failure it queries the Fly Machines API, finds any worker machines in `stopped` state, and starts them. Started machines surface as a successful probe on the next tick; if start didn't help (real crashloop), failures keep climbing and the alert still fires. Requires `FLY_API_TOKEN` secret on the app — without it, recovery is a no-op and behavior matches PR #4358.
+
+  Also corrects the misleading comment block in `fly.toml` that asserted autostart was wired up.
+
+- 5740802: docs(aao-verified): make the two axes truly orthogonal — Live is no longer a downstream of Spec. The prerequisite framing was wrong: a seller without a sandbox/test endpoint (common for SDK-built agents whose wire format is guaranteed by the SDK, or for production-only platforms that have no test-mode surface) can earn (Live) directly by enrolling a compliance account. The eight observability checks already exercise wire format, filters, lifecycle, and scope introspection through real traffic, which makes a separate simulation pass redundant for that seller. Conversely, a test agent earns (Spec) as a complete claim.
+
+  Updated copy in `docs/building/aao-verified.mdx`:
+
+  - Top-level framing now states the axes are orthogonal, not hierarchical.
+  - (Live) eligibility table no longer says "Currently holds (Spec)".
+  - "(Live) only" badge reading is now a normal, valid claim — not a "rare and transient" state.
+  - Mark semantics list (Live) only as a holding alongside (Spec) only and (Spec + Live).
+  - Lifecycle: revoking (Spec) no longer revokes (Live); revoking (Live) no longer touches (Spec).
+
+  Updated `docs/building/conformance.mdx` to match: both marks attest conformance via different evidence (Spec via simulation, Live via real-traffic observability).
+
+  No code changes — the badge model already supported `verification_modes: ['live']` standalone; the only thing that needed fixing was the documentation that incorrectly claimed otherwise.
+
+- ffee34d: Bump `@adcp/sdk` from `^6.19.1` to `^7.0.0`.
+
+  7.0.0 ships the SDK-side fixes for five compliance-harness issues we filed against `adcp-client` ([#1676](https://github.com/adcontextprotocol/adcp-client/issues/1676) – [#1680](https://github.com/adcontextprotocol/adcp-client/issues/1680)) after probing Wonderstruck against the AAO conformance suite:
+
+  - `request-normalizer` no longer fabricates `account` from `brand.domain` on `create_media_buy` — missing `account` now throws `ValidationError` at the client boundary, per the AdCP 3.0 spec and the v2 sunset policy (#1676).
+  - `PackageRequest` normalizer throws on the pre-3.0 `product_ids: string[]` and `budget: {total, currency}` shapes — there's no safe translation for these (which id wins? which currency?) so it fails closed (#1677).
+  - Webhook storyboards skip cleanly when no `webhook_receiver` is configured instead of sending a relative `push_notification_config.url` and false-failing (#1678).
+  - `ComplianceResult.failures[]` now carries the structured `adcp_error` payload + `validation` detail, so heartbeat output reveals real wire-level failures instead of dropping to `error: {}` (#1679).
+  - Storyboards whose `required_tools` aren't all present in the agent's discovered toolset are graded `not_applicable` at the storyboard level, surfaced via `storyboards_missing_tools` / `storyboards_not_applicable` on the result root — they no longer cascade `partial` to the track (#1680).
+
+  Net effect for AAO heartbeat output: false-positive passes go away (no more badges issued against fabricated-account requests), false-negative track drops go away (controller-dependent storyboards on agents that don't expose controller stop dragging unrelated tracks to `partial`), and failures become diagnosable from the heartbeat alone instead of needing a separate SDK-level probe.
+
+  Typecheck clean, 873/873 unit tests pass on 7.0.0.
+
+- c9121fc: Stop two recurring `#admin-errors` log streams:
+
+  - `network-consistency-reporter`: null-guard `extractDeclaredProperties` so brand rows with `brand_manifest IS NULL` no longer crash the worker with `Cannot read properties of null (reading 'brands')`. The outer org-selection query now filters `brand_manifest IS NOT NULL`, and the per-org loop drops manifest-less brands before picking `brands[0]`.
+
+  - `announcement-trigger`: surface Slack's `response_metadata.messages` (the only place validation errors name the offending block/field) in the thrown `Error.message`, and add a redacted block-shape summary (per-block type + text/url/alt lengths) to the failure log. Bare `Slack API error: invalid_blocks` lines now carry actionable detail. Capped at 1KB to bound log size for pathological Slack responses, and `imageUrlLength` is only logged when the scheme is `https`. Header text is also clamped to Slack's 150-char `plain_text` cap so over-long `organizations.name` values can't push the header past the limit.
+
+- d0c84e4: fix(registry): per-agent `visibility` is the only listing gate (legacy `member_profiles.is_public` no longer hides public agents)
+
+  `member_profiles.is_public` is the **member-directory** flag (per migration 011: `-- Show in member directory`) and predates per-agent `visibility`. Continuing to gate the agent registry on it silently hid agents whose owners explicitly marked them `public` whenever the parent profile wasn't listed in the member directory — breaking the AAO member-profile UI's "Visibility: Public — Listed publicly and added to brand.json" promise.
+
+  Drops the profile-level `is_public` filter in:
+
+  - `FederatedIndexService.listAllAgents` / `listAllPublishers` / `lookupDomain` / `getStats` (back the public registry surface)
+  - `AgentService.listAgents` / `getAgentByUrl` (and the redundant "public agent on private profile → hide" early-continue)
+  - `CrawlerService.populateFederatedIndex` (publisher crawl)
+
+  Per-agent `visibility` (`public` / `members_only` / `private`) and per-publisher `is_public` are now authoritative. Profile-level `is_public` continues to gate the `/Members` directory listing only — its documented purpose.
+
+- 063e317: spec(errors): tighten `AUTH_REQUIRED` prose to warn on retry storms
+
+  `AUTH_REQUIRED` conflates two operationally distinct cases — credentials missing (genuinely correctable) and credentials presented but rejected (terminal — needs human rotation). A buyer agent treating both as `correctable` will retry-loop on revoked tokens, hammering seller SSO endpoints in a pattern indistinguishable from a brute-force probe.
+
+  The 3.1 line will eventually split this into `AUTH_MISSING` and `AUTH_INVALID` via #3739. Until that split ships, the prose tightening is the only operational guidance against the retry-storm pattern. The wire code stays `AUTH_REQUIRED` with `recovery: correctable`; the description and `enumMetadata.suggestion` now spell out the two sub-cases and the SHOULD-NOT-auto-retry rule for the rejected-credential case. Agents apply the operational distinction at the application layer by branching on whether credentials were attached to the failing request.
+
+  Updates:
+
+  - `static/schemas/source/enums/error-code.json` — `enumDescriptions.AUTH_REQUIRED` and `enumMetadata.AUTH_REQUIRED.suggestion` rewritten to spell out both sub-cases and the retry-storm risk. The description follows the same summary-then-`Sub-cases (full guidance).` shape already used by `GOVERNANCE_DENIED` / `GOVERNANCE_UNAVAILABLE`, with a cross-reference to `error-handling.mdx#auth_required-sub-cases`.
+  - `docs/building/implementation/error-handling.mdx` — adds an `AUTH_REQUIRED sub-cases` Mintlify `<Warning>` callout under the Authentication and Access table; the recovery example switch now derives `requestHadCredentials` locally from `error.request_had_credentials` so a reader pasting the snippet doesn't hit `ReferenceError`.
+
+  Wire format unchanged. No new enum values. No recovery classification change at the structured level. Senders that already emit `AUTH_REQUIRED` keep working; receivers gain the documented sub-case discipline.
+
+  Also drops two stale forward-merge changeset leftovers (`envelope-field-present-check-type`, `fix-asset-union-dedup`) whose work has already shipped to 3.0.x and is also already in-tree on `main` — without this cleanup the next 3.1.0 cut would emit duplicate CHANGELOG entries.
+
+- f87d027: Docs: implementer guidance for `verify_brand_claim` and consumer-side UI conventions for rejected claims.
+
+  `building-a-brand-agent.mdx` gains a new section, "Adding verify_brand_claim", covering the layered capability on top of the identity tier: capability declaration with `supported_claim_types`, the internal state model (subsidiary portfolio, parent declaration, property registry, trademark registry, pending-claim queue, archive), per-claim-type request validation and response shaping, the public-vs-authorized field split, the `pending_review` aging contract, per-purpose JWK setup (`adcp_use: "response-signing"` separate from `request-signing`), the `{caller_identity, claim_type, claim-target}` rate-limiting pattern with `Retry-After` and prefer-cached-prior-answer behavior, per-status `Cache-Control` recommendations, and a reference pattern for surfacing `pending_review` to the brand's portfolio team. The role table and deployment checklist are extended accordingly.
+
+  A new page, `docs/brand-protocol/ui-guidance.mdx`, collects consumer-side conventions for rendering `disputed` / `not_ours` rejections — DSP inventory shopping, portfolio explorer, creative-clearance, brand-safety pipelines. Covers attribution language (render rejections as the rejecting brand's first-person statement), recovery paths for the rejected leaf publisher (there is no protocol-level appeal — update or remove the claim), audit-trail recommendations (keep the signed envelope), and legal-exposure considerations (the consumer surface owns editorial framing; AdCP delivers the signed answer).
+
+  No schema changes. Both additions are non-normative consumer-side guidance — the canonical normative spec remains the `verify_brand_claim` task page.
+
+- 6da3000: spec(bundling): preserve sub-schema `$id`s when inlining `$ref`s into the bundled tree
+
+  Closes #3868. The pre-resolved `bundled/` tree shipped with every release inlined `$ref`'d sub-schemas without preserving their `$id`s, so validators reading the bundle saw only the response-root `$id`. Pairs with the `schemaId` addition in #3867 — without this fix, `schemaId` on bundled tools would just restate the tool name the adopter already knows.
+
+  **What changes in the published artifact.** Every inlined sub-schema in `dist/schemas/{version}/bundled/**/*.json` now carries the `$id` of the source schema it was inlined from, rewritten to the versioned flat-tree URI. Concretely, inside `bundled/signals/activate-signal-response.json`:
+
+  ```diff
+   "activation_key": {
+     "title": "Activation Key",
+     "type": "object",
+  +  "$id": "/schemas/3.1.0/core/activation-key.json",
+     "oneOf": [...]
+   }
+  ```
+
+  Ajv 8 (and any draft-07-conformant validator in non-strict mode) reads these inline `$id`s and emits them in `error.schemaPath` / `error.parentSchema.$id`. SDKs that already implement longest-prefix-match resolution (like `@adcp/sdk`'s TypeScript client) surface the deep sub-schema `$id` on `error.issues[].schema_id` without code changes.
+
+  **Pipeline change** (`scripts/build-schemas.cjs`), four passes added or extended:
+
+  - `resolveRefs` no longer destructures `$id` away when merging an inlined ref into its parent. `$schema` is still dropped (only meaningful at document root). When a parent declares its own `$id` alongside `$ref` (the deprecated-alias pattern, e.g. `signal-pricing-option.json` aliasing `vendor-pricing-option.json`), the parent's `$id` wins so the alias's identity is preserved.
+  - `versionInlineSchemaIds` post-pass rewrites every inner `$id` from source form (`/schemas/core/foo.json`) to the versioned flat-tree URI (`/schemas/{version}/core/foo.json`). Idempotent on already-versioned `$id`s; leaves external/relative `$id`s alone.
+  - `stripIdsFromSubtreesWithLocalRefs` post-pass deletes `$id` from any subtree whose descendants carry a local `$ref` (`#/...`). The hoist passes (`hoistNestedDefsToRoot`, `hoistDuplicateInlineEnums`) move shared definitions to root `$defs` and rewrite call-sites to `{$ref: "#/$defs/Foo"}` — those fragment refs resolve against the _nearest enclosing `$id`_, so preserving `$id` on a subtree containing them changes the resolution scope and Ajv reports `"can't resolve reference #/$defs/Foo from id <inlined-$id>"`. Stripping the conflicting `$id` yields the document-root scope the local refs need; subtrees free of local refs (e.g. `version-envelope`, `activation-key`) keep their `$id`.
+  - `dedupBundledSchemaIds` post-pass is first-wins on identical `$id` values within one document. Same source schema referenced from multiple co-locations (e.g. `version-envelope` in an `allOf`) produces multiple inlined subtrees; Ajv refuses to compile a schema with duplicate `$id`s even in non-strict mode. First-wins anchors the schema's identity at the first occurrence; subsequent occurrences fall back to the nearest enclosing `$id`-bearing ancestor when SDK error reporting walks up.
+
+  **What survives.** 1532 sub-`$id`s across the 81 bundled schemas (avg ~19 per file) — every bundled tool gains deep-`$id` surface area. Notable preserved cases: `version-envelope`, `activation-key`, `account-ref`, `brand-ref`, `context`, `ext`, plus most asset / asset-requirement sub-schemas. Stripped cases: any sub-schema whose subtree gets dedup'd-enum hoists rewritten into it (e.g. `delivery-metrics`, `targeting`, `format`, `catalog`, `pricing-options/price-breakdown`).
+
+  **Tests** in `tests/build-schemas-preserve-subschema-ids.test.cjs` (12 cases): alias-wins, sibling-key precedence, version-stamping post-pass + idempotency + external-`$id` passthrough + array-recursion `isRoot`, strip-on-local-ref + leave-on-absolute-ref, dedup first-wins, root-shadow protection.
+
+  **Compatibility.** No wire-format change. No new validation behavior on any code path. Bundled artifact compiles cleanly under Ajv 8 (`strict: false` recommended for the same reasons it always was — `additionalProperties: true` etc. — but no longer required for duplicate-`$id` reasons specifically). The bytes that change in the published `bundled/` artifact are metadata-only `$id` keywords on subtrees.
+
+- 57e7a2f: Certification: three defense-in-depth follow-ups from the #4657 review.
+
+  - **#4659** — static-guard regex in `cert-not-completed-sentinel.test.ts` now matches multi-line backtick `return` literals (`[\s\S]` with non-greedy bound), so a future contributor can't slip a multi-line rejection past the wrapper-required guard. Added a regression test that synthesises a multi-line offender.
+  - **#4660** — added a CI guard test that scans every `.ts` file in `server/src/addie/mcp/` and asserts only `certification-tools.ts` may emit the `Module {ID} completed!` or `# Congratulations! The learner passed the capstone!` success-line prefixes. Prevents a future tool from echoing or summarising prior completions in a way that would trick Sage's rule into announcing success.
+  - **#4662** — `createCertificationToolHandlers` now pins `boundUserId` at construction and asserts on every `getUserId()` that the captured user hasn't been swapped. Doc comment on the factory clarifies the handler set MUST NOT be cached across users. Makes any future cross-tenant handler-set reuse fail loud rather than silently leaking state.
+
+- c9ca76d: Fix `universal/comply-controller-mode-gate.yaml` lint failure: sample_request was missing the required `account: { sandbox: true }` field. The storyboard tests the live-mode denial path (seller resolves auth → live account → returns FORBIDDEN), which is unrelated to the `account.sandbox` payload claim — but the payload still needs to be schema-valid as defense-in-depth before reaching the per-account gate. Added the `account` block plus an explanatory comment.
+
+  No behavioral change to the storyboard's assertions — the denial path was already being tested correctly; only the schema-drift gate now passes.
+
+- 3022d23: Storyboard: mark all six independent `deterministic_*` phases as `depends_on: []`, and document `Phase.depends_on` in the storyboard schema
+
+  All six phases of the `deterministic_testing` storyboard — `deterministic_account`, `deterministic_media_buy`, `deterministic_creative`, `deterministic_session`, `deterministic_delivery`, `deterministic_budget` — each create their own state in-phase (their own account, media buy, creative, or session via `comply_test_controller`-gated steps) and consume no `$context.*` value produced by an earlier phase. They were exposed to the runner's default cross-phase cascade ("phase depends on all prior phases"), which over-cascaded: when a seller without `si_initiate_session` correctly skipped `deterministic_session/initiate_session` with `missing_tool`, the cascade also tripped `deterministic_delivery` and `deterministic_budget`. The same risk existed for the other three phases on any adopter that legitimately skips an earlier deterministic phase. Explicit `depends_on: []` removes the false dependency in all six.
+
+  Also documents `Phase.depends_on` in `storyboard-schema.yaml` — the field was supported by the runner (introduced in adcp-client#1161) but undocumented in the spec-side schema, which is why this trap kept catching storyboard authors.
+
+  Reported in adcp-client#1711 follow-up.
+
+- 95a776f: Docs: add the now-required `account.supported_billing` block to the four
+  `get_adcp_capabilities` example JSON blocks that declare `media_buy`
+  support.
+
+  Since #3750 (`fix(schema): make account.supported_billing conditional on
+media_buy protocol`), the response schema requires `account.supported_billing`
+  whenever `supported_protocols` contains `media_buy`. Four illustrative
+  examples in the docs (`creative/sales-agent-creative-capabilities.mdx`,
+  `media-buy/specification.mdx`, `reference/migration/channels.mdx`,
+  `reference/migration/geo-targeting.mdx`) were not updated alongside the
+  schema and have been failing CI's schema validation step on `3.0.x` HEAD,
+  blocking every other patch PR against the branch.
+
+  Each example now includes `"account": { "supported_billing": ["operator",
+"agent"] }`, matching the pattern already used in
+  `docs/building/integration/accounts-and-agents.mdx`. Documentation only —
+  no protocol behavior change.
+
+- 3e5eddd: Clarify `signal_agent_segment_id` description in `activate-signal-request.json` and `get-signals-response.json` to prevent confusion with the `signal_id` catalog object. The field accepts only the opaque string returned by `get_signals`, not the structured `SignalID` object. Also removes wrong `signal_id`/`destination`/`options` SDK-compat aliases from the training agent's `activate_signal` tool definition. Refs #3349 — the `adcp-client` scenario fix tracked separately.
+- fbdd40d: fix(schema): add required status + task_id to all async submitted sub-schemas, close #4077
+
+  All six async-response-submitted sub-schemas (create-media-buy, update-media-buy, build-creative, sync-catalogs, sync-creatives, get-products) were missing `status: const "submitted"` and `task_id` from their `properties` and `required` arrays. The parent task-response schemas already required both fields in their submitted branches; the sub-schemas were simply inconsistent with the parent contract.
+
+  When `task_id` is omitted from a submitted envelope, jsonschema's deepest-schema-path heuristic picks the wrong union branch and reports a misleading status-enum error (`'submitted' is not one of ['pending_creatives', ...]`) instead of the actionable `required: task_id` violation. This sends implementors hunting through the wrong schemas. Empirically verified (adcp-client-python#570).
+
+  Each sub-schema now mirrors its parent's submitted branch: `status: const "submitted"`, `task_id` (x-entity: task), optional `message`, and optional advisory `errors`. `additionalProperties: true` retained to match all parent schemas. Descriptions updated from "usually empty or just context" to accurately describe the async-task polling contract.
+
+  Non-breaking: any conformant 3.0.0 implementation already emits both fields (the parent union's oneOf already enforces them at the wire level). The IETF errata test is satisfied — no previously-conformant implementation needs to change code.
+
+  Cherry-pick to 3.0.x after merge.
+
+- b62c407: spec(errors): wire-placement guidance for `GOVERNANCE_DENIED` and `GOVERNANCE_UNAVAILABLE`
+
+  `error-code.json` defined the codes' semantics but didn't say WHERE in the response they appear. Different storyboards interpreted differently — issue #3914 surfaced one mismatch where the brand-rights compliance storyboard expected `expect_error: code: GOVERNANCE_DENIED` even though `acquire_rights` already has a first-class `AcquireRightsRejected` discriminated arm with `reason`. Adopters returning the spec-correct Rejected shape were failing the storyboard.
+
+  The `enumDescriptions` for both codes now state placement explicitly:
+
+  - **`GOVERNANCE_DENIED`** — structured business outcome, not a system error. When the task response defines a structured rejection arm (e.g., `AcquireRightsRejected`), that arm is the canonical denial shape — populate `status: "rejected"` + `reason`, do NOT additionally emit the code in `errors[]` or `adcp_error`, and do NOT flip transport-level failure markers. When the task has no rejection arm (e.g., `create_media_buy` returns the `Error` arm), populate `errors[].code` AND `adcp_error.code` per the two-layer model and DO flip transport markers.
+  - **`GOVERNANCE_UNAVAILABLE`** — system error, governance call failed at all. Always populate both layers with the code and flip transport markers. Sellers MUST NOT use a structured rejection arm for unavailability even when the task offers one — the buyer's recovery semantics differ (retry-with-backoff vs. restructure-or-escalate).
+
+  The contrast resolves the question the storyboard mismatch surfaced: thrown adcp_error is reserved for governance-call failure modes (parallel to `GOVERNANCE_UNAVAILABLE`), not for adopter-controlled denials.
+
+  The MUST NOT against dual-emission isn't a behavior change — `AcquireRightsRejected` and `CreativeRejected` already declare `not: { required: [errors] }` at the schema layer, so emitting `errors[]` alongside a rejection arm was already a schema violation. The doc-comment makes the rule discoverable from the error code without changing what conformant senders produce.
+
+  Also adds a parallel storyboard-authoring note in `error-handling.mdx`: when the task response has a discriminated rejection arm, assertions should use `check: field_value, path: "status", value: "rejected"` rather than `check: error_code`. The existing `error_code` guidance is correct for tasks without a rejection arm; the new note covers the rejection-arm path that surfaced via #3914.
+
+  Closes the doc-comment item on #3918; companion to #3914 (storyboard fix is separate work).
+
+- 67953a1: docs(governance): non-normative note on per-finding attribution as the audit surface for internal specialist composition
+
+  Doc follow-up to #3015. The merged "One governance agent per account" rationale already explains that internal specialist review (pharma MLR, brand safety, legal, category) composes inside the configured governance agent. This adds one paragraph naming the audit surface that makes the internal decomposition observable: each entry on `check-governance-response.findings[]` carries `category_id` (agent-internal taxonomy — which specialism flagged it) and `policy_id` (the specific policy that triggered). Buyers and sellers see one consolidated decision; per-finding attribution lets them trace which specialist contributed to a denial or condition without the protocol needing to surface multiple agents.
+
+  The schema's `category_id` description already points readers at the spec for the composition story; this paragraph completes the round-trip — spec points back at `findings[]` as the audit surface. Non-normative; zero schema impact.
+
+  Closes #3433.
+
+- 91f417f: IdentityMatch & frequency capping architecture, with the wire-spec change and the data-flow boundary contract landing as authoritative protocol docs. Counting and policy live in the buyer's impression tracker; the IdentityMatch service consumes only cap-fire events at the boundary.
+
+  **Wire spec changes** (`identity-match-response.json`):
+
+  - Adds `serve_window_sec` (integer, 1–300, default 60) — per-package single-shot fcap window. After serving the user one impression on each eligible package within this window, the publisher MUST re-query Identity Match before serving from those packages again. Not a router response cache TTL.
+  - Removes `ttl_sec`. Originally documented as a router cache TTL but operationally functioned as a per-package serve throttle. TMP is pre-launch (experimental, pre-3.0.0 GA) and not subject to deprecation cycles, so the field is removed outright.
+
+  **Doc updates:**
+
+  - `docs/trusted-match/specification.mdx` — adds `serve_window_sec` field, removes `ttl_sec`, adds normative conformance invariants for IdentityMatch eligibility (audience intersection; cap-state presence check; active state; audience freshness). Updates the caching section for the new contract.
+  - `docs/trusted-match/identity-match-implementation.mdx` (new page) — frequency-cap data flow (boundary contract): the cap-fire event the impression tracker writes into the IdentityMatch cap-state store, and how the IdentityMatch service consumes it at query time. The protocol does not constrain how the impression tracker counts impressions, evaluates windows, or decides when a cap fires — those concerns live entirely in the buyer's impression-tracking pipeline.
+  - `docs/trusted-match/buyer-guide.mdx` — updates frequency-cap management to reflect the impression-tracker / IdentityMatch split, and the serve-window contract section.
+  - `docs/trusted-match/migration-from-axe.mdx` — adds OpenRTB 2.6 `User.eids[]` cross-walk for buyers bridging from OpenRTB-shaped pipelines.
+
+  **Three-layer model:**
+
+  - Wire spec (normative) — what crosses an agent boundary.
+  - Conformance invariants (normative) — backend-agnostic eligibility logic, including a presence check against cap-state.
+  - Boundary contract (normative for the cap-state store API) — what events flow from the impression tracker into the IdentityMatch cap-state store. Storage backend is implementer choice; the reference store ships in `adcp-go/targeting/fcap` (Valkey 9 hashes with HSETEX).
+
+  **Cap-state store surface:** `RecordCap(userIdentity, fields, expireAt)` and `IsCapped(userIdentity, field)`, where `field` is `{seller_agent_url, package_id}`. v1 keys cap-state at `(user_identity, seller_agent_url, package_id)`; broader-dimension caps (advertiser, campaign, creative, line item) are a future extension to the boundary contract.
+
+  **Architecture history** preserved at `specs/identitymatch-fcap-architecture.md` — captures design decisions, deferred security/privacy follow-ups, the rollout plan, and consolidated Slack/PR-review threads. Earlier iterations of the design (counter-based exposure tracking, log-based tracking with `impression_id` dedup, `fcap_keys` label model) were unwound — counting, dedup, and policy evaluation depend on buyer-internal concerns the protocol shouldn't constrain.
+
+  All TMP surfaces remain `x-status: experimental`. Per the experimental-status contract, fields on this surface are not subject to deprecation cycles until 3.0.0 GA.
+
+  **Tracked deferred follow-ups** (not in this PR):
+
+  - TMPX harvest → competitor-suppression attack
+  - Eligibility-as-audience-membership oracle (honeypot package_ids)
+  - Consent revocation between IdentityMatch and impression
+  - Side-channel via eligibility deltas
+  - `hashed_email` in TMPX leak surface
+  - DoS amplification via large `package_ids[]`
+  - Cap-state extensions for advertiser/campaign/creative dimensions
+  - Identity-graph plug-point in the impression tracker
+
+- a4e67f0: Stop paging `#admin-errors` on expected per-agent / per-API failures.
+
+  - `/api/discover-agent` now classifies the discovery error via `classifyMCPError` and logs `unreachable` / `wrong_path` (e.g. stale `*.trycloudflare.com` tunnel URLs, agent advertising MCP at a non-standard path) at `warn` with a structured `kind` + actionable `message` in the 502 response. Only `unknown` kinds still escalate via `logger.error`. `TimeoutError` was already a separate branch and is now `warn` too, since it's a per-agent issue rather than a system fault.
+  - `lumaFetch` no longer logs `logger.error` on every non-2xx; it just throws. Every call site already logs on catch — `getEventHosts` deliberately at `debug` because hosts API access is best-effort — so 404s from `/event/get-hosts` (events the API key can't see) stop paging. The endpoint, status, and body are now included in the thrown message so callers' single error log still has them.
+
+- a93d2b0: fix(compliance): `measurement_terms_rejected` — UUID-aliased idempotency_keys + spec-aligned narrative
+
+  The `media_buy_seller/measurement_terms_rejected` storyboard shipped hardcoded `idempotency_key` literals on both `create_media_buy` steps. Combined with runner-side dynamic `start_time` substitution (the runner shifts stale dates forward to keep the buy future-dated), this produced **same key + different body** on every run against a long-running seller deployment, arming the spec-mandated `IDEMPOTENCY_CONFLICT` on the seller side. Switch to `$generate:uuid_v4#…` aliases so each run mints fresh keys (matches the established pattern across the storyboard suite).
+
+  Also rewrites the narrative, which previously told implementers the buyer "retries the same `create_media_buy` `idempotency_key` with an adjusted payload" — a direct spec violation — to describe minting a fresh key for the retry.
+
+  Closes #4219. Refs adcontextprotocol/adcp-client#1586.
+
+- f9a1edd: Membership upgrade flow now follows the Stripe Customer Portal URL when `/api/checkout-session` returns 409. Previously the dashboard surfaced "Upgrade" buttons for tiers above the org's current sub, but clicking them routed through the checkout intake — which `blockIfActiveSubscription` refuses by design — and the client discarded the `customer_portal_url` from the 409 body, dead-ending the user on a toast like "already on Explorer ($50.00)". `proceedToCheckout` in `dashboard-membership.html` and both checkout entry points in `dashboard.html` now redirect to the returned portal URL so tier changes complete end-to-end.
+- 469b6d3: Add `discriminator: { propertyName }` to 16 `oneOf` unions in `static/schemas/source/` whose variants already declare the same required property as a `const` with distinct string values, and tighten `scripts/audit-oneof.mjs` to assert that any `discriminator.propertyName=X` is backed by every non-ref variant declaring `properties.X` as required const with distinct values.
+
+  Affected schemas: `adagents.json`, `compliance/comply-test-controller-response.json`, `content-standards/artifact.json`, `core/activation-key.json`, `core/creative-item.json`, `core/deployment.json`, `core/destination.json`, `core/optimization-goal.json` (3 unions), `core/requirements/catalog-field-binding.json` (2 unions), `core/signal-pricing.json`, `creative/preview-creative-response.json`, `creative/preview-render.json`.
+
+  Non-breaking: the OpenAPI `discriminator` keyword is ignored by JSON Schema 2020-12 validators that don't recognize it; the existing `const`-property pattern remains the source of truth. Codegen targets that respect the keyword (msgspec, openapi-typescript, datamodel-code-generator) now emit a properly-narrowed union without per-variant casts. Tracking: adcp#3917.
+
+- c09f2e0: Add `discriminator: { propertyName }` to two more `oneOf` unions previously deferred from #3928:
+
+  - `core/pricing-option.json` `#/oneOf` (`pricing_model`) — Ajv resolves the cross-file `$ref` to each `pricing-options/*-option.json` correctly when all schemas are pre-loaded; the deferral was based on a faulty isolated-compile test.
+  - `core/format.json` `#/properties/assets/items/oneOf/14/properties/assets/items/oneOf` (`asset_type`) — required `asset_type` on each of the 12 inner variants directly so Ajv's discriminator support can find it without traversing `allOf`.
+
+  The 15-variant outer oneOf at `#/properties/assets/items` is still deferred — it mixes `item_type: "individual"` (14 variants with `asset_type`) and `item_type: "repeatable_group"` (no `asset_type`), so a single discriminator key doesn't cover it without a structural restructure. Tracked separately. Same for the boolean-discriminator unions (`get-adcp-capabilities-response.json` `supported`, `update-content-standards-response.json` `success`) which need an enum migration. Tracking: adcp#3917.
+
+- 9a50d4e: verification: cleanup follow-ups after #3524 ships.
+
+  **Docs.** `docs/building/aao-verified.mdx` was last updated for the orthogonal-axes framing (#3536) but didn't mention the per-version model that #3524 just shipped. Updated:
+
+  - New "Per-version badges" section explaining that each badge is identified by `(agent, role, AdCP version)`, agents can hold parallel-version badges, and version-pinned vs. legacy URL behavior.
+  - "Display" section now documents both URL shapes (`/badge/{role}.svg` auto-upgrade and `/badge/{role}/{version}.svg` version-pinned), with examples for each.
+  - JWT claim block adds `adcp_version` and explicit verifier guidance ("verifiers MUST check `adcp_version` against the AdCP version they care about" — closes the cross-version replay concern raised in the Stage 2 security review).
+  - "Registry filter" section gains a "brand.json enrichment" subsection documenting the `aao_verification.badges[]` array, the `roles[]` / `modes_by_role` deprecation notice, and the AdCP 4.0 removal target.
+
+  **Refactor (testability).** `enrichAgentEntries`'s shaping logic was a closure inside the brand.json route handler — unreachable from unit tests. Extracted to `services/aao-verification-enrichment.ts` as `buildAaoVerificationBlock(badges)`. The route handler keeps the JSON traversal and assignment; the builder is a pure function with 14 new unit tests covering empty input, single-badge, multi-version dedupe (caller-ordering preserved), modes_by_role flattening (the "buyer pinned to 3.0 sees the wrong contract" footgun), adcp_version shape filtering (defense in depth), and the deprecation notice content. Code-review nit on PR #3604.
+
+  **Trivia.** `PROTOCOL_LABELS` in `dashboard-agents.html` gained a comment pinning the invariant that label values must not end in "Agent" (otherwise `${protocol} Agent${versionSegment}` would produce "Media Buy Agent Agent 3.1"). DX expert nit from #3603.
+
+  What this PR does NOT change:
+
+  - Wire format on any surface — the brand.json enrichment output is byte-for-byte identical to what shipped in #3604.
+  - Panel UX — role grouping and "show all versions" disclosure (#3603) explicitly defer until parallel-version badges land in production and we have real buyer feedback to design against.
+
+- a1b89c9: Add `proposal_finalize_asap_timing` storyboard scenario covering `start_time: "asap"` on `create_media_buy`.
+
+  The existing `proposal_finalize` scenario only tested the ISO 8601 date string form. This new scenario
+  exercises the spec-defined `"asap"` string literal (from `start-timing.json`), catching wrapper-layer
+  rejections that accept ISO dates but reject the asap form before the handler runs. Registered under
+  both `sales-guaranteed` and `sales-proposal-mode` specialism indexes.
+
+- 579d205: compliance(storyboard): fix proposal-mode fixture authoring in `sales_proposal_mode` and `media_buy_seller/proposal_finalize`
+
+  Two pre-existing storyboard authoring issues, surfaced by `@adcp/sdk` PR #1603 (which made `create_media_buy` actually exercise proposal-mode end-to-end instead of silently sending `packages` regardless):
+
+  1. **`sales_proposal_mode`** authored `proposal_id: "balanced_reach_q2"` as a literal in two places (refine step + create_media_buy step). The training-agent's seed proposals don't include that id (it seeds `pinnacle_cross_channel`, `viewpoint_multi_screen`, `sparq_social_amplification`, `novamind_ai_audience`). Switched both to `$context.proposal_id` so the storyboard dynamically references whichever proposal the brief returned, matching the pattern `media_buy_seller/proposal_finalize` already uses.
+
+  2. **Both storyboards** now include `io_acceptance` on the `create_media_buy` fixture. AdCP 3.0+ proposals with guaranteed inventory carry an `insertion_order` with `requires_signature: true` after finalization; sellers reject `create_media_buy` against such proposals without `io_acceptance`. The finalize step's `context_outputs` captures `proposals[0].insertion_order.io_id`, and the create_media_buy step references it via `$context.io_id`.
+
+  3. **`sales_proposal_mode`** previously jumped straight from refine to create_media_buy, which kept the proposal in `draft` status. Added a `finalize_proposal` phase between them (matching the pattern in `media_buy_seller/proposal_finalize`) so the proposal transitions to `committed` before acceptance.
+
+  Forward-compatible with both pre-#1603 and post-#1603 SDK behavior — all six tenant matrix runs pass against both. /sales lifts from 258 → 259 steps (the new finalize step counts).
+
+  Patch-eligible per the conformance-additive rule (additive scenarios / fixture corrections that bring storyboards into alignment with the spec's own normative proposal-lifecycle).
+
+- 7c63315: docs(provenance): frame provenance as transport, not compliance; warn on `human_oversight` ↔ `disclosure.required` combo
+
+  Three honesty tightenings to the AI provenance and disclosure surface in response to external legal review of the regulatory framing:
+
+  - **`docs/creative/provenance.mdx`**: The intro `<Info>` callout previously read "AdCP's provenance metadata _provides_ the structured, machine-readable disclosure that these regulations require." That overstates what a wire format can do — the legal obligation under EU AI Act Article 50(5) is a user-facing disclosure by the deployer at first exposure, not a transmission obligation on the supply chain. Rewrites to describe AdCP as the transport that carries the signals these regulations rely on, with the legal obligation remaining with the deployer.
+
+  - **`docs/creative/provenance.mdx`**: Adds a `<Warning>` in the Human oversight section noting that `human_oversight` and `disclosure.required` are independent — the protocol does not derive one from the other. Article 50(4) carve-outs for human-edited or human-directed AI output have factual prerequisites the schema cannot evaluate, so asserting `human_oversight: edited` or `directed` does not by itself justify `disclosure.required: false`. Sellers and governance agents may treat the combination as audit-worthy. Closes the obvious abuse vector a hostile reading would name first.
+
+  - **`docs/governance/creative/provenance-verification.mdx`**: Rewrites the Art 50 and SB 942 mapping paragraphs. Art 50 obligations sit on providers (50(2)) and deployers (50(4)/(5)), not the supply chain — the deployer in advertising is typically the advertiser or agency. SB 942 obligations sit on covered platforms (MAU threshold). In both cases, `disclosure.required` is the declaring party's claim, not a determination the protocol makes; a seller relying on `required: false` without verification is relying on a buyer's claim.
+
+  - **`static/schemas/source/core/provenance.json`**: Mirrors the warnings in the `human_oversight` and `disclosure.required` field descriptions so SDK consumers reading the schema get the same framing.
+
+  No wire changes; descriptions and prose only.
+
+- f34ba8b: docs(webhooks): clarify that the **registration channel** determines webhook envelope shape — there is no per-call discriminator. AdCP `push_notification_config` (task arg) always delivers the AdCP `mcp-webhook-payload` envelope; A2A `TaskPushNotificationConfig` (native A2A push registration) always delivers A2A `StreamResponse`-wrapped `Task` / `TaskStatusUpdateEvent` per A2A 1.0 §4.3.3. The two channels are independent and a buyer MAY register both.
+
+  This closes [adcontextprotocol/adcp#4246](https://github.com/adcontextprotocol/adcp/issues/4246) without a schema change. The issue's premise — "sellers default to match inbound transport, buyers need an override field to escape it" — was wrong: each registration channel is already purpose-built for its envelope shape, so the buyer picks the channel that matches the receiver. An A2A sync buyer that wants AdCP-shape webhooks puts `push_notification_config` in the AdCP task args inside the `SendMessage` body — no new field needed; an A2A buyer that wants A2A-shape webhooks registers through A2A's native push mechanism.
+
+  Verified against [a2a.proto §TaskPushNotificationConfig](https://github.com/a2aproject/A2A/blob/main/specification/a2a.proto): A2A 1.0's push config has no encoding-negotiation field, confirming that wire shape is fixed per-channel rather than per-registration.
+
+  **`docs/building/by-layer/L3/webhooks.mdx`** — replaces an earlier draft of a "Protocol override" subsection with §"Registration channel determines envelope shape": a two-row table mapping registration channel to delivered envelope, the rationale for channel-as-discriminator over transport-matched, and the typical "A2A sync, AdCP-shape webhooks" case worked example.
+
+- 1d4cd0d: Fix stale email in admin person-detail view and member list after a primary-email swap. `person_relationships.email` and `organization_memberships.email` denormalize `users.email`, but the three write paths that mutate `users.email` (`mergeUsers`, `PUT /api/me/linked-emails/primary`, and the WorkOS `user.updated` webhook) were not all refreshing both denorms — the most common gap was `person_relationships.email`, which is what the admin "person" header reads. Refreshes are now applied in all three paths inside the same transaction as the swap, and a backfill migration (476) repairs the rows that already drifted.
+- 56caaf2: Register `verify_brand_claim`, `verify_brand_claims` (bulk), and the shared `verification-status.json` enum in `static/schemas/source/index.json`. The tools and schemas shipped in PRs #4540 and #4603 but the central schema registry was missed — this restores parity with `get_brand_identity`, `get_rights`, etc., for any consumer that reads the registry for discovery (closes #4604).
+- 9bfeb9e: Stop posting agent/user input errors to `#admin-errors`. The MCP server catch block now distinguishes `ToolError` (expected — logged at `warn`) from genuine exceptions (logged at `error`), matching the pattern already used in `claude-client.ts`. `POST /api/registry/properties/save` and `POST /api/registry/brands/save` now pre-check `review_status === 'pending'` and return 409, parallel to the existing authoritative-source check, instead of letting the DB throw and bubble up as a 500.
+- f74aa81: spec(conformance): rejection-arm vs `errors[]` mutual-exclusion test + storyboard alignment
+
+  Closes #3998. The wire-placement guidance on `GOVERNANCE_DENIED` (shipped to `main` via #3929 and to 3.0.x via #3996) is normative MUST-language: when a task response defines a structured rejection arm (`AcquireRightsRejected`, `CreativeRejected`), the arm IS the canonical denial shape — sellers MUST NOT additionally emit the error code in `errors[]` or `adcp_error`. The schema enforces this with `not: { required: ["errors"] }` on each rejection arm.
+
+  Until now the rule was asserted only in prose. This change adds executable conformance:
+
+  - **`tests/rejection-arm-mutual-exclusion.test.cjs`** — schema-validation conformance check that fails before the storyboards do if the `not: { required: ["errors"] }` constraint regresses on either rejection arm. Asserts both directions: canonical rejection-arm shape (status + reason, no errors[]) accepts; rejection-arm with errors[] populated rejects. Wired into the aggregate `npm test` run.
+  - **`brand_rights/governance_denied` storyboard** — assertions corrected to the rejection-arm path. Was asserting `check: error_code, value: "GOVERNANCE_DENIED"` on a task whose canonical denial shape is `status: "rejected"` + `reason`. Now asserts `field_value path: "status" value: "rejected"` plus `field_present path: "reason"`. Closes the storyboard portion of #3914 (storyboard was rejecting spec-correct adopter responses).
+  - **`media_buy_seller/governance_denied` storyboard** — narrative tightened to make Case-2 of the rule explicit (no rejection arm → `errors[]` + `adcp_error` populated; transport markers flipped). Cross-references the brand-rights scenario as the Case-1 counterpart.
+
+  Wire format unchanged. Schema constraints unchanged. Pure conformance + documentation: the schema rule was already in place; this change makes it discoverable from a failing test and aligns the existing storyboards with the rule.
+
+- 47e4280: compliance(request-signing): add negative vector 028 — unsigned `tasks/cancel` JSON-RPC POST → `request_signature_required` (closes #4327)
+
+  Vector 028 grades the `protocol_methods_required_for` namespace introduced in #4326. The runner POSTs an unsigned `{"method":"tasks/cancel",...}` JSON-RPC body to a verifier whose capability declares `required_for: []` and `protocol_methods_required_for: ["tasks/cancel"]`. A correct verifier resolves the JSON-RPC envelope's `method` field, matches it against `protocol_methods_required_for`, and rejects with `request_signature_required`. A verifier that only consults `required_for` (the AdCP-tool namespace) would silently accept — which is the regression this vector locks out.
+
+  Gating: vector 028 is skipped when the agent doesn't declare `protocol_methods_required_for`. When the agent declares the bucket but doesn't enforce it, the vector FAILs (does not SKIP). Same shape as the existing capability-gated negative vectors.
+
+  Conformance harness addition only — no schema changes, no normative spec changes. Patch-eligible per the playbook (additive scenarios are patch-eligible). Cross-namespace match prevention (signed `tools/call` with `params.name: "tasks/cancel"` MUST NOT satisfy `protocol_methods_required_for`) is enforced server-side via the test-agent's `mcpOperationResolver` and unit-tested there; a positive-vector cross-namespace test deferred to a future PR (requires a live signing harness for the positive case).
+
+- 114f244: spec(conventions): reserve `ctx_metadata` as adapter-internal round-trip key
+
+  Reserves the top-level key `ctx_metadata` on AdCP resource objects (Product, MediaBuy, Package, Creative, AudienceSegment, Signal, RightsGrant) as a publisher-to-SDK round-trip cache for adapter-internal state. SDKs MUST strip the key before wire egress and MUST emit a warning-level log entry when stripping, so operators can detect accidental collisions with existing adapter code. Buyers never see this field.
+
+  The convention is non-binding at the wire level — these resources already declare `additionalProperties: true` so existing payloads remain valid. The reservation locks the keyword name before two SDKs converge on it accidentally and ship divergent semantics. PropertyList and CollectionList are out of scope (`additionalProperties: false`) until a follow-up PR widens those schemas.
+
+  Closes #3640.
+
+- 045d57f: Fix: `save_agent` and `PUT /registry/agents/:url/connect` now reject auth tokens containing NUL, CR, or LF bytes with a clear user-facing message, instead of bubbling a Postgres `invalid byte sequence for encoding "UTF8": 0x00` 500 from the `auth_token_hint` TEXT-column write. The hint generator also sanitizes those characters as defense-in-depth. NUL crashes Postgres TEXT-column writes; CR/LF are HTTP header-injection vectors — neither is legitimate in an Authorization header per RFC 7235.
+- 7aeca49: chore(deps): bump `@adcp/sdk` to ^6.19.0; drop vector-028 skipVectors workaround
+
+  `@adcp/sdk@6.18.0` added the adversarial builder for conformance vector `028-unsigned-protocol-method-required` ([adcp-client#1644](https://github.com/adcontextprotocol/adcp-client/pull/1644)), which the test-agent's storyboard matrix had been skipping via `skipVectors` since vector 028 landed in [adcp#4335](https://github.com/adcontextprotocol/adcp/pull/4335). `6.19.0` ships the proposal-mode enricher fix ([adcp-client#1649](https://github.com/adcontextprotocol/adcp-client/pull/1649)) that PR #1603's over-application surfaced — required for the storyboard matrix to stay green at SDK 6.18+.
+
+  Vector 028 grades the `protocol_methods_required_for` namespace introduced in [adcp#4326](https://github.com/adcontextprotocol/adcp/pull/4326) — an unsigned `tasks/cancel` JSON-RPC POST against a verifier declaring `protocol_methods_required_for: ["tasks/cancel"]` MUST 401 with `request_signature_required`. The test-agent's strict route already enforces this; this PR closes the loop by removing the local skip so the runner actually exercises the vector.
+
+  Matrix lift (+1 step per tenant from vector 028 grading):
+
+  | Tenant            | Before | After |
+  | ----------------- | ------ | ----- |
+  | /signals          | 58     | 59    |
+  | /sales            | 258    | 260   |
+  | /governance       | 102    | 103   |
+  | /creative         | 118    | 119   |
+  | /creative-builder | 100    | 101   |
+  | /brand            | 45     | 46    |
+
+- c9ca76d: Bump `@adcp/sdk` from ^7.3.0 to ^7.6.0. The SDK now registers the `impairment.coherence` storyboard assertion (adcontextprotocol/adcp-client#1801) and emits a `not_applicable` hint for inverse-rule deferred families (#1810), unblocking the wiring on all five specialisms that exercise the cross-resource join — `audience-sync`, `sales-catalog-driven`, `creative-ad-server`, `creative-template`, `creative-generative`. The transient deferral introduced earlier in this PR is reversed.
+
+  Storyboard floors re-baselined to capture the SDK's new storyboards (+2 per tenant typical) and the `/governance` step-skip reclassification (−2 passing steps, +4 clean). Same pattern as the SDK 7.0.0 bump in #4465.
+
+  No spec changes here — this changeset is the tooling enable-step only. The `impairment.coherence` rule, scope, and docs land in `.changeset/2859-impairment-coherence-assertion.md` (minor). Read together.
+
+- 4a98e74: docs(skill): document the four implementation-dependent `issues[]` fields callers may see
+
+  `skills/call-adcp-agent/SKILL.md` already documents the three required `issues[]` fields (`pointer`, `keyword`, `variants`) that every conformant validator surfaces. Adds the four optional fields a calling agent will encounter when the seller's validator opts into them — `discriminator`, `schemaId`, `allowedValues`, `hint` — with a one-line preface clarifying these are implementation-dependent (not every validator emits them) and an updated recovery order: read `hint` first when present, then `discriminator`, then walk `variants`.
+
+  Two new rows added to the symptom-fix lookup table for the same fields.
+
+  No wire-format change. Pure documentation: shipping these fields is already a valid validator extension; this just gives callers a curated path through them.
+
+  Surfaced from the @adcp/sdk side after PR #1283 / #1309 added the fields and PR #1268 / #1361 hit recurring drift between the local SDK skill copy (which already documented them) and the upstream bundle (which didn't). With this merged, the SDK's `npm run sync-schemas` no longer rewrites the file out from under contributors.
+
+- 4150f34: fix(training-agent + compliance): re-baseline storyboard floors after fixing four pre-existing failures on main.
+
+  Main was running at the exact 69-clean floor for `/sales` with 4 storyboards real-failing — any flake on `media_buy_seller/audience_buy_flow`'s phantom-rejection step dropped it below floor. Four bugs, each independent:
+
+  - **`/sales/mcp` (v6 framework) was missing `syncEventSources` and `logEvent`** in `TrainingSalesPlatform`. The SDK framework only advertises platform methods that exist, so `sync_event_sources` / `log_event` steps in `event_dedup_flow` and `performance_buy_flow` were silently skipped — leaving subsequent `create_media_buy` steps with optimization_goals referencing event_sources rejected as "not registered". Wired both methods through to the v5 handlers with brand_domain threaded from `ctx.account.ctx_metadata` (same pattern as `syncAudiences`).
+  - **Phantom-rejection steps in `audience_buy_flow` and `performance_buy_flow` were missing `expect_error: true`.** Both steps submit a `create_media_buy` with an intentionally-unregistered id and assert the rejection's error.field; the SDK runner needs the marker to invert pass/fail. Added `expect_error: true` + `negative_path: payload_well_formed`, matching `invalid_transitions`.
+  - **`proposal_finalize_asap_timing` rejected with `IO_REQUIRED`.** The scenario narrative claimed `io_acceptance` was "intentionally omitted because requires_signature is false on this proposal" — but the training agent's seeded proposal carries `requires_signature: true`. The scenario's discriminating assertion is `start_time: "asap"`, not the IO gate; including `io_acceptance` keeps the IO gate satisfied so the start-timing form is what's tested. Added `context_outputs` for `io_id` extraction and included `io_acceptance` on the create step.
+
+  After fixes, `/sales` lifts from 69→73 clean (350 passing). Other tenants also lifted from the SDK roll-up and earlier work; floors bumped with 1-clean buffer for flake tolerance:
+
+  | Tenant           | Old floor | New floor | Observed |
+  | ---------------- | --------- | --------- | -------- |
+  | signals          | 70:111    | 74:111    | 75       |
+  | sales            | 69:315    | 72:340    | 73       |
+  | governance       | 69:151    | 73:151    | 74       |
+  | creative         | 69:169    | 73:169    | 74       |
+  | creative-builder | 66:146    | 70:146    | 71       |
+  | brand            | 69:96     | 73:96     | 74       |
+
+  Known failing storyboards that did not lift cleanly and are left for follow-up:
+
+  - `media_buy_seller/dependency_impairment` + `dependency_impairment_cardinality` (#4685/#4677): need full impairment-tracking in the TA — creative-status transitions don't currently propagate to `media_buy.impairments[]`, and `update_media_buy` swap-assignment doesn't clear stale entries. Feature work, not a fix.
+  - `signed_requests-strict-required` / `signed_requests-strict-forbidden`: vectors signed without (or with) content-digest can't pass a verifier mode that requires (or forbids) it. The SDK grader's `covers_content_digest: 'either'` permissiveness rule doesn't account for the structural incompatibility. Needs SDK-side fix or expanded `skipVectors` list.
+
+  Files:
+
+  - `server/src/training-agent/v6-sales-platform.ts` — `syncEventSources` + `logEvent` wired into `TrainingSalesPlatform.sales`.
+  - `static/compliance/source/protocols/media-buy/scenarios/audience_buy_flow.yaml` — `expect_error: true` on phantom-audience step.
+  - `static/compliance/source/protocols/media-buy/scenarios/performance_buy_flow.yaml` — `expect_error: true` on phantom-source step.
+  - `static/compliance/source/protocols/media-buy/scenarios/proposal_finalize_asap_timing.yaml` — `io_acceptance` on the asap create step + `io_id` context output on finalize.
+  - `.github/workflows/training-agent-storyboards.yml`, `scripts/run-storyboards-matrix.sh` — floors lifted.
+
+- 8edd3f9: fix(compliance): UUID-aliased idempotency_keys across remaining storyboard scenarios
+
+  Extends the [#4218](https://github.com/adcontextprotocol/adcp/pull/4218) precedent (`measurement_terms_rejected`) to the rest of the suite. 15 storyboard steps across 9 scenarios still shipped hardcoded `idempotency_key` literals on state-mutating tasks (`create_media_buy`, `sync_creatives`, `sync_plans`, `update_media_buy`). The runner shifts dynamic `start_time` substitutions forward to keep buys future-dated, so against a long-running seller deployment those static keys collide cross-run with the same key + a different canonical body, arming the spec-mandated `IDEMPOTENCY_CONFLICT` (or, when the seller's emit shape changed between runs, replaying a now-spec-non-compliant cached payload — the production failure mode that surfaced this).
+
+  Switch every remaining literal to `$generate:uuid_v4#<scenario>_<step>` so each storyboard run mints fresh keys and never collides with stale cached state. Affected scenarios: `creative_fate_after_cancellation` (5), `governance_approved`, `governance_conditions`, `governance_denied`, `governance_denied_recovery` (3), `invalid_transitions`, `inventory_list_no_match`, `inventory_list_targeting`, `pending_creatives_to_start`.
+
+  Closes #4230.
+
 ## 3.0.12
 
 ### Patch Changes
